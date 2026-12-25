@@ -154,3 +154,15 @@ pub fn Mesh.upper_triangular(m: Mesh) -> bool {
     }
     true
 }
+
+/// `nonOrthDeltaCoeffs` (stabilised `1/max(n & d, 0.05 |d|)`) for the internal faces, as used by
+/// the `uncorrected` and `corrected` snGrad schemes; boundary faces keep `delta_coeffs`.
+pub fn Mesh.nonorth_delta_coeffs(m: Mesh) -> Vec<f64> {
+    let out = m.delta_coeffs.clone()
+    for f in 0..m.n_internal {
+        let delta = m.cc[m.neighbour[f]].sub(m.cc[m.owner[f]])
+        let unit = m.sf[f].div(m.mag_sf[f])
+        out[f] = 1.0 / unit.dot(delta).max(0.05 * delta.mag())
+    }
+    out
+}

@@ -1,0 +1,23 @@
+/// Reading surface fields.
+namespace hemofoam.fields
+
+/// Read a surfaceScalarField (e.g. `phi`) into values over all faces.
+pub fn read_surface_scalar(path: str, m: hemofoam.mesh.Mesh) -> Vec<f64> needs { std.sys.Fs } fails { hemofoam.io.FoamError } {
+    let d = hemofoam.io.parse_dict(read_text_file(path)?) catch {
+        hemofoam.io.FoamError { msg } => fail hemofoam.io.FoamError { msg: "$path: $msg" },
+    }
+    let out: Vec<f64> = Vec.filled(m.n_faces, 0.0)
+    let inner = hemofoam.io.parse_field_value(d.toks("internalField")?, 1, m.n_internal)?
+    for f in 0..m.n_internal { out[f] = inner[0][f] }
+    let bf = d.sub("boundaryField")?
+    for p in 0..m.patches.len() {
+        if m.is_empty_patch(p) { continue }
+        let .Some(ei) = patch_entry(bf, m, p) else { fail hemofoam.io.FoamError { msg: "$path: no boundaryField entry for ${m.patches[p].name}" } }
+        let pd = bf.entries[ei].sub[0].clone()
+        if pd.has("value") {
+            let v = hemofoam.io.parse_field_value(pd.toks("value")?, 1, m.patches[p].size)?
+            for i in 0..m.patches[p].size { out[m.patches[p].start + i] = v[0][i] }
+        }
+    }
+    out
+}

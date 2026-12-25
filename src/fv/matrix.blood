@@ -1,0 +1,226 @@
+/// `fvMatrix`: an LDU matrix plus source and the per-boundary-face `internalCoeffs` /
+/// `boundaryCoeffs`, with OpenFOAM's `A()`, `H()`, `flux()`, `setReference` and segregated solve.
+namespace hemofoam.fv
+
+pub struct FvMatrix {
+    nc: u64
+    a: hemofoam.linalg.Ldu
+    source: Vec<Vec<f64>>
+    /// `internalCoeffs` per component and boundary face.
+    ic: Vec<Vec<f64>>
+    /// `boundaryCoeffs` per component and boundary face.
+    bcf: Vec<Vec<f64>>
+    /// Explicit flux correction (non-orthogonal laplacian), empty when none.
+    flux_corr: Vec<f64> = []
+}
+
+pub fn FvMatrix.zero(m: hemofoam.mesh.Mesh, nc: u64) -> FvMatrix {
+    let source: Vec<Vec<f64>> = []
+    let ic: Vec<Vec<f64>> = []
+    let bcf: Vec<Vec<f64>> = []
+    for _ in 0..nc {
+        source.push(Vec.filled(m.n_cells, 0.0))
+        ic.push(Vec.filled(m.n_boundary(), 0.0))
+        bcf.push(Vec.filled(m.n_boundary(), 0.0))
+    }
+    let a = hemofoam.linalg.Ldu {
+        diag: Vec.filled(m.n_cells, 0.0),
+        upper: Vec.filled(m.n_internal, 0.0),
+        lower: Vec.filled(m.n_internal, 0.0),
+        asym: false,
+    }
+    FvMatrix { nc, a, source, ic, bcf }
+}
+
+/// `negSumDiag()`
+pub fn FvMatrix.neg_sum_diag(mut fm: FvMatrix, ad: hemofoam.linalg.LduAddr) {
+    for f in 0..ad.up.len() {
+        fm.a.diag[ad.lo[f]] -= fm.a.lower[f]
+        fm.a.diag[ad.up[f]] -= fm.a.upper[f]
+    }
+}
+
+/// `A += B` (`sign` 1) or `A -= B` (`sign` -1).
+priv fn combine(mut fm: FvMatrix, b: FvMatrix, minus: bool) {
+    for c in 0..fm.a.diag.len() {
+        if minus { fm.a.diag[c] -= b.a.diag[c] } else { fm.a.diag[c] += b.a.diag[c] }
+    }
+    for f in 0..fm.a.upper.len() {
+        if minus {
+            fm.a.upper[f] -= b.a.upper[f]
+            fm.a.lower[f] -= b.a.lower[f]
+        } else {
+            fm.a.upper[f] += b.a.upper[f]
+            fm.a.lower[f] += b.a.lower[f]
+        }
+    }
+    fm.a.asym = fm.a.asym || b.a.asym
+    for k in 0..fm.nc {
+        for c in 0..fm.source[k].len() {
+            if minus { fm.source[k][c] -= b.source[k][c] } else { fm.source[k][c] += b.source[k][c] }
+        }
+        for i in 0..fm.ic[k].len() {
+            if minus {
+                fm.ic[k][i] -= b.ic[k][i]
+                fm.bcf[k][i] -= b.bcf[k][i]
+            } else {
+                fm.ic[k][i] += b.ic[k][i]
+                fm.bcf[k][i] += b.bcf[k][i]
+            }
+        }
+    }
+    if b.flux_corr.len() > 0 {
+        if fm.flux_corr.len() == 0 {
+            fm.flux_corr = Vec.filled(b.flux_corr.len(), 0.0)
+        }
+        for i in 0..b.flux_corr.len() {
+            if minus { fm.flux_corr[i] -= b.flux_corr[i] } else { fm.flux_corr[i] += b.flux_corr[i] }
+        }
+    }
+}
+
+pub fn FvMatrix.add(mut fm: FvMatrix, b: FvMatrix) { combine(mut fm, b, false) }
+
+pub fn FvMatrix.subtract(mut fm: FvMatrix, b: FvMatrix) { combine(mut fm, b, true) }
+
+/// `fvm == su`: `source += V*su` for a cell field `su` (per component).
+pub fn FvMatrix.eq_field(mut fm: FvMatrix, m: hemofoam.mesh.Mesh, su: Vec<Vec<f64>>) {
+    for k in 0..fm.nc {
+        for c in 0..m.n_cells { fm.source[k][c] += m.vol[c] * su[k][c] }
+    }
+}
+
+/// `setReference(celli, value)`
+pub fn FvMatrix.set_reference(mut fm: FvMatrix, cell: u64, value: f64) {
+    fm.source[0][cell] += fm.a.diag[cell] * value
+    fm.a.diag[cell] += fm.a.diag[cell]
+}
+
+/// The non-empty patches with their face ranges, in patch order.
+priv fn active_patch(m: hemofoam.mesh.Mesh, p: u64) -> bool { !m.is_empty_patch(p) }
+
+priv fn cmpt_av(fm: FvMatrix, bf: u64) -> f64 {
+    if fm.nc == 1 { return fm.ic[0][bf] }
+    (fm.ic[0][bf] + fm.ic[1][bf] + fm.ic[2][bf]) / 3.0
+}
+
+/// `D()`: diagonal plus the component average of the internal coefficients.
+pub fn FvMatrix.d(fm: FvMatrix, m: hemofoam.mesh.Mesh) -> Vec<f64> {
+    let d = fm.a.diag.clone()
+    for p in 0..m.patches.len() {
+        if !active_patch(m, p) { continue }
+        for i in 0..m.patches[p].size {
+            let face = m.patches[p].start + i
+            d[m.owner[face]] += cmpt_av(fm, face - m.n_internal)
+        }
+    }
+    d
+}
+
+/// `A()` = D/V as an extrapolated-calculated scalar field.
+pub fn FvMatrix.a_field(fm: FvMatrix, m: hemofoam.mesh.Mesh, name: str) -> hemofoam.fields.VolField {
+    let d = fm.d(m)
+    let f = hemofoam.fields.VolField.extrapolated(name, "[0 0 -1 0 0 0 0]", 1, m)
+    for c in 0..m.n_cells { f.c[0][c] = d[c] / m.vol[c] }
+    correct_bcs(mut f, m)
+    f
+}
+
+/// `H()` of the matrix for the field `psi` (internal values), with invalid components zeroed.
+pub fn FvMatrix.h_field(fm: FvMatrix, m: hemofoam.mesh.Mesh, ad: hemofoam.linalg.LduAddr, psi: hemofoam.fields.VolField, name: str) -> hemofoam.fields.VolField {
+    let h = hemofoam.fields.VolField.extrapolated(name, psi.dims, fm.nc, m)
+    let valid = m.solution_d()
+    let hop: Vec<f64> = Vec.filled(m.n_cells, 0.0)
+    for k in 0..fm.nc {
+        let bd: Vec<f64> = Vec.filled(m.n_cells, 0.0)
+        for p in 0..m.patches.len() {
+            if !active_patch(m, p) { continue }
+            for i in 0..m.patches[p].size {
+                let face = m.patches[p].start + i
+                bd[m.owner[face]] += fm.ic[k][face - m.n_internal]
+            }
+        }
+        for c in 0..m.n_cells { bd[c] = -bd[c] }
+        for p in 0..m.patches.len() {
+            if !active_patch(m, p) { continue }
+            for i in 0..m.patches[p].size {
+                let face = m.patches[p].start + i
+                bd[m.owner[face]] += cmpt_av(fm, face - m.n_internal)
+            }
+        }
+        for c in 0..m.n_cells { h.c[k][c] = bd[c] * psi.c[k][c] }
+        hemofoam.linalg.h_op(mut hop, fm.a, ad, psi.c[k])
+        for c in 0..m.n_cells { h.c[k][c] += hop[c] + fm.source[k][c] }
+        for p in 0..m.patches.len() {
+            if !active_patch(m, p) { continue }
+            for i in 0..m.patches[p].size {
+                let face = m.patches[p].start + i
+                h.c[k][m.owner[face]] += fm.bcf[k][face - m.n_internal]
+            }
+        }
+        for c in 0..m.n_cells { h.c[k][c] /= m.vol[c] }
+    }
+    correct_bcs(mut h, m)
+    if fm.nc == 3 {
+        for k in 0..3 {
+            if !valid[k] {
+                for c in 0..m.n_cells { h.c[k][c] = 0.0 }
+                for i in 0..h.b[k].len() { h.b[k][i] = 0.0 }
+            }
+        }
+    }
+    h
+}
+
+/// `flux()` of a scalar matrix for the solution `psi`: face values over all faces.
+pub fn FvMatrix.flux(fm: FvMatrix, m: hemofoam.mesh.Mesh, ad: hemofoam.linalg.LduAddr, psi: hemofoam.fields.VolField) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(m.n_faces, 0.0)
+    let fh = hemofoam.linalg.face_h(fm.a, ad, psi.c[0])
+    for f in 0..m.n_internal { out[f] = fh[f] }
+    for p in 0..m.patches.len() {
+        if !active_patch(m, p) { continue }
+        for i in 0..m.patches[p].size {
+            let face = m.patches[p].start + i
+            let bf = face - m.n_internal
+            out[face] = fm.ic[0][bf] * psi.c[0][m.owner[face]] - fm.bcf[0][bf]
+        }
+    }
+    if fm.flux_corr.len() > 0 {
+        for f in 0..m.n_faces { out[f] += fm.flux_corr[f] }
+    }
+    out
+}
+
+/// Segregated solve of the matrix for `psi`, one valid component at a time; returns the log
+/// lines. `ctrl` comes from `fvSolution` for the field name `dict_name`.
+pub fn FvMatrix.solve(fm: FvMatrix, m: hemofoam.mesh.Mesh, ad: hemofoam.linalg.LduAddr, mut psi: hemofoam.fields.VolField, ctrl: hemofoam.linalg.SolverControls) -> str fails { hemofoam.io.FoamError } {
+    let log: str = ""
+    let source: Vec<Vec<f64>> = fm.source.clone()
+    for p in 0..m.patches.len() {
+        if !active_patch(m, p) { continue }
+        for i in 0..m.patches[p].size {
+            let face = m.patches[p].start + i
+            for k in 0..fm.nc { source[k][m.owner[face]] += fm.bcf[k][face - m.n_internal] }
+        }
+    }
+    let valid: Vec<bool> = if fm.nc == 3 { m.solution_d() } else { [true] }
+    let names: Vec<str> = ["x", "y", "z"]
+    for k in 0..fm.nc {
+        if !valid[k] { continue }
+        let sys = hemofoam.linalg.Ldu { diag: fm.a.diag.clone(), upper: fm.a.upper.clone(), lower: fm.a.lower.clone(), asym: fm.a.asym }
+        for p in 0..m.patches.len() {
+            if !active_patch(m, p) { continue }
+            for i in 0..m.patches[p].size {
+                let face = m.patches[p].start + i
+                sys.diag[m.owner[face]] += fm.ic[k][face - m.n_internal]
+            }
+        }
+        let fname: str = if fm.nc == 1 { psi.name.clone() } else { "${psi.name}${names[k]}" }
+        let x = psi.c[k].clone()
+        let perf = hemofoam.linalg.solve(sys, ad, mut x, source[k], ctrl, fname)?
+        psi.c[k] = x
+        if ctrl.log { log.push(hemofoam.linalg.perf_line(perf)) }
+    }
+    correct_bcs(mut psi, m)
+    log
+}

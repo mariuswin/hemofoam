@@ -1,0 +1,221 @@
+/// Finite-volume operators (`fvm::` implicit, `fvc::` explicit) with OpenFOAM's Gauss schemes.
+namespace hemofoam.fv
+
+pub const SMALL: f64 = 1.0e-15
+
+/// `fvm::ddt(psi)`, Euler: `diag = V/dt`, `source = psi_old V/dt`.
+pub fn fvm_ddt_euler(m: hemofoam.mesh.Mesh, nc: u64, old: Vec<Vec<f64>>, dt: f64) -> FvMatrix {
+    let fm = FvMatrix.zero(m, nc)
+    let rdt = 1.0 / dt
+    for c in 0..m.n_cells { fm.a.diag[c] = rdt * m.vol[c] }
+    for k in 0..nc {
+        for c in 0..m.n_cells { fm.source[k][c] = rdt * old[k][c] * m.vol[c] }
+    }
+    fm
+}
+
+/// Interpolation weights of a convection scheme (`linear`, `upwind`) for flux `phi`.
+pub fn scheme_weights(m: hemofoam.mesh.Mesh, scheme: str, phi: Vec<f64>) -> Vec<f64> fails { hemofoam.io.FoamError } {
+    if scheme == "linear" { return m.weights.clone() }
+    if scheme == "upwind" {
+        let w: Vec<f64> = Vec.filled(m.n_faces, 1.0)
+        for f in 0..m.n_internal { w[f] = if phi[f] >= 0.0 { 1.0 } else { 0.0 } }
+        return w
+    }
+    fail hemofoam.io.FoamError { msg: "interpolation scheme $scheme is not supported (linear, upwind)" }
+}
+
+/// `fvm::div(phi, psi)` with Gauss interpolation weights `w`.
+pub fn fvm_div(m: hemofoam.mesh.Mesh, ad: hemofoam.linalg.LduAddr, phi: Vec<f64>, psi: hemofoam.fields.VolField, w: Vec<f64>) -> FvMatrix {
+    let fm = FvMatrix.zero(m, psi.nc)
+    for f in 0..m.n_internal {
+        let lw = -w[f] * phi[f]
+        fm.a.lower[f] = lw
+        fm.a.upper[f] = lw + phi[f]
+    }
+    fm.a.asym = true
+    fm.neg_sum_diag(ad)
+    for p in 0..m.patches.len() {
+        if m.is_empty_patch(p) { continue }
+        for i in 0..m.patches[p].size {
+            let face = m.patches[p].start + i
+            let bf = face - m.n_internal
+            for k in 0..psi.nc {
+                let cf = bc_coeffs(psi, m, p, face, k)
+                fm.ic[k][bf] = phi[face] * cf.vic
+                fm.bcf[k][bf] = -phi[face] * cf.vbc
+            }
+        }
+    }
+    fm
+}
+
+/// `fvm::laplacian(gamma, psi)` with an uncorrected or orthogonal snGrad: `gamma` holds face
+/// values over all faces, `dcoef` the delta coefficients the snGrad scheme uses.
+pub fn fvm_laplacian(m: hemofoam.mesh.Mesh, ad: hemofoam.linalg.LduAddr, gamma: Vec<f64>, psi: hemofoam.fields.VolField, dcoef: Vec<f64>) -> FvMatrix {
+    let fm = FvMatrix.zero(m, psi.nc)
+    let gms: Vec<f64> = Vec.with_capacity(m.n_faces)
+    for f in 0..m.n_faces { gms.push(gamma[f] * m.mag_sf[f]) }
+    for f in 0..m.n_internal {
+        let v = dcoef[f] * gms[f]
+        fm.a.upper[f] = v
+        fm.a.lower[f] = v
+    }
+    fm.neg_sum_diag(ad)
+    for p in 0..m.patches.len() {
+        if m.is_empty_patch(p) { continue }
+        for i in 0..m.patches[p].size {
+            let face = m.patches[p].start + i
+            let bf = face - m.n_internal
+            for k in 0..psi.nc {
+                let cf = bc_coeffs(psi, m, p, face, k)
+                fm.ic[k][bf] = gms[face] * cf.gic
+                fm.bcf[k][bf] = -gms[face] * cf.gbc
+            }
+        }
+    }
+    fm
+}
+
+/// Uniform face field.
+pub fn uniform_faces(m: hemofoam.mesh.Mesh, v: f64) -> Vec<f64> { Vec.filled(m.n_faces, v) }
+
+/// Linear interpolation of a scalar field to all faces (boundary faces take the patch value).
+pub fn interpolate(m: hemofoam.mesh.Mesh, f: hemofoam.fields.VolField, k: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(m.n_faces, 0.0)
+    for i in 0..m.n_internal {
+        let vp = f.c[k][m.owner[i]]
+        let vn = f.c[k][m.neighbour[i]]
+        out[i] = m.weights[i] * (vp - vn) + vn
+    }
+    for p in 0..m.patches.len() {
+        if m.is_empty_patch(p) { continue }
+        for i in 0..m.patches[p].size {
+            let face = m.patches[p].start + i
+            out[face] = f.b[k][face - m.n_internal]
+        }
+    }
+    out
+}
+
+/// `fvc::flux(U)` = `Sf & interpolate(U)` (linear).
+pub fn fvc_flux(m: hemofoam.mesh.Mesh, u: hemofoam.fields.VolField) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(m.n_faces, 0.0)
+    for i in 0..m.n_internal {
+        let o = m.owner[i]
+        let n = m.neighbour[i]
+        let w = m.weights[i]
+        let ix = w * (u.c[0][o] - u.c[0][n]) + u.c[0][n]
+        let iy = w * (u.c[1][o] - u.c[1][n]) + u.c[1][n]
+        let iz = w * (u.c[2][o] - u.c[2][n]) + u.c[2][n]
+        let s = m.sf[i]
+        out[i] = s.x * ix + s.y * iy + s.z * iz
+    }
+    for p in 0..m.patches.len() {
+        if m.is_empty_patch(p) { continue }
+        for i in 0..m.patches[p].size {
+            let face = m.patches[p].start + i
+            let bf = face - m.n_internal
+            let s = m.sf[face]
+            out[face] = s.x * u.b[0][bf] + s.y * u.b[1][bf] + s.z * u.b[2][bf]
+        }
+    }
+    out
+}
+
+/// `fvc::grad(p)`, Gauss linear: internal cell values per component.
+pub fn fvc_grad(m: hemofoam.mesh.Mesh, p: hemofoam.fields.VolField) -> Vec<Vec<f64>> {
+    let pf = interpolate(m, p, 0)
+    let g: Vec<hemofoam.fields.V3> = Vec.filled(m.n_cells, hemofoam.fields.V3.zero())
+    for f in 0..m.n_internal {
+        let v = m.sf[f].scale(pf[f])
+        g[m.owner[f]] = g[m.owner[f]].add(v)
+        g[m.neighbour[f]] = g[m.neighbour[f]].sub(v)
+    }
+    for q in 0..m.patches.len() {
+        if m.is_empty_patch(q) { continue }
+        for i in 0..m.patches[q].size {
+            let face = m.patches[q].start + i
+            let c = m.owner[face]
+            g[c] = g[c].add(m.sf[face].scale(pf[face]))
+        }
+    }
+    let out: Vec<Vec<f64>> = [Vec.filled(m.n_cells, 0.0), Vec.filled(m.n_cells, 0.0), Vec.filled(m.n_cells, 0.0)]
+    for c in 0..m.n_cells {
+        let v = g[c].div(m.vol[c])
+        out[0][c] = v.x
+        out[1][c] = v.y
+        out[2][c] = v.z
+    }
+    out
+}
+
+/// `fvc::div(phi)` (`surfaceIntegrate`): cell values.
+pub fn fvc_div(m: hemofoam.mesh.Mesh, phi: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(m.n_cells, 0.0)
+    for f in 0..m.n_internal {
+        out[m.owner[f]] += phi[f]
+        out[m.neighbour[f]] -= phi[f]
+    }
+    for p in 0..m.patches.len() {
+        if m.is_empty_patch(p) { continue }
+        for i in 0..m.patches[p].size {
+            let face = m.patches[p].start + i
+            out[m.owner[face]] += phi[face]
+        }
+    }
+    for c in 0..m.n_cells { out[c] /= m.vol[c] }
+    out
+}
+
+/// `fvc::surfaceSum(mag(phi))`
+pub fn surface_sum_mag(m: hemofoam.mesh.Mesh, phi: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(m.n_cells, 0.0)
+    for f in 0..m.n_internal {
+        out[m.owner[f]] += phi[f].abs()
+        out[m.neighbour[f]] += phi[f].abs()
+    }
+    for p in 0..m.patches.len() {
+        if m.is_empty_patch(p) { continue }
+        for i in 0..m.patches[p].size {
+            let face = m.patches[p].start + i
+            out[m.owner[face]] += phi[face].abs()
+        }
+    }
+    out
+}
+
+/// `fvc::ddtCorr(U, phi)` for Euler (`ddtPhiCoeff` -1, the v1712 coupling coefficient), using
+/// the old-time `U` and `phi`.
+pub fn ddt_corr(m: hemofoam.mesh.Mesh, u_old: hemofoam.fields.VolField, phi_old: Vec<f64>, dt: f64) -> Vec<f64> {
+    let rdt = 1.0 / dt
+    let uf = fvc_flux(m, u_old)
+    let out: Vec<f64> = Vec.filled(m.n_faces, 0.0)
+    for f in 0..m.n_internal {
+        let corr = phi_old[f] - uf[f]
+        let coeff = 1.0 - (corr.abs() / (phi_old[f].abs() + SMALL)).min(1.0)
+        out[f] = coeff * rdt * corr
+    }
+    for p in 0..m.patches.len() {
+        if m.is_empty_patch(p) { continue }
+        let fixed = fixes_value(u_old, p)
+        for i in 0..m.patches[p].size {
+            let face = m.patches[p].start + i
+            let corr = phi_old[face] - uf[face]
+            let coeff = if fixed { 0.0 } else { 1.0 - (corr.abs() / (phi_old[face].abs() + SMALL)).min(1.0) }
+            out[face] = coeff * rdt * corr
+        }
+    }
+    out
+}
+
+/// Volume-weighted average `sum(V f)/sum(V)`.
+pub fn weighted_average(m: hemofoam.mesh.Mesh, f: Vec<f64>) -> f64 {
+    let s: f64 = 0.0
+    let v: f64 = 0.0
+    for c in 0..m.n_cells {
+        s += m.vol[c] * f[c]
+        v += m.vol[c]
+    }
+    s / v
+}

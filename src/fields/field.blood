@@ -81,7 +81,7 @@ pub fn VolField.new(name: str, dims: str, nc: u64, m: hemofoam.mesh.Mesh, bc: Ve
         b.push(Vec.filled(m.n_boundary(), 0.0))
         g.push(Vec.filled(m.n_boundary(), 0.0))
     }
-    VolField { name: name.clone(), dims: dims.clone(), nc, c, b, g, bc }
+    VolField { name: name.clone(), dims: dims.clone(), nc, c, b, g, bc: bc.clone() }
 }
 
 /// Same shape as `f` (name, dims, boundary types), all values zero.
@@ -93,7 +93,11 @@ pub fn VolField.like(f: VolField, name: str, m: hemofoam.mesh.Mesh) -> VolField 
 /// `extrapolatedCalculated`).
 pub fn VolField.extrapolated(name: str, dims: str, nc: u64, m: hemofoam.mesh.Mesh) -> VolField {
     let bc: Vec<Bc> = []
-    for p in 0..m.patches.len() { bc.push(if m.is_empty_patch(p) { Bc.Empty } else { Bc.Extrapolated }) }
+    // constraint patches keep their constraint type, as OpenFOAM's calculated fields do
+    for p in 0..m.patches.len() {
+        let t = m.patches[p].ptype
+        bc.push(if t == "empty" { Bc.Empty } else if t == "symmetry" || t == "symmetryPlane" { Bc.Symmetry } else { Bc.Extrapolated })
+    }
     VolField.new(name, dims, nc, m, bc)
 }
 

@@ -1,0 +1,115 @@
+/// Boundary-condition coefficients and evaluation (`fvPatchField::valueInternalCoeffs` & co.,
+/// `evaluate`, `snGrad`) for the v1 subset.
+namespace hemofoam.fv
+
+/// The four matrix coefficient sets of one boundary face for one component.
+@derive(Copy)
+pub struct BcCoeffs {
+    vic: f64
+    vbc: f64
+    gic: f64
+    gbc: f64
+}
+
+/// Diagonal of the symmetry transform for component `k`: `|n_k|` (vectors), 0 (scalars).
+priv fn sym_diag(f: hemofoam.fields.VolField, m: hemofoam.mesh.Mesh, face: u64, k: u64) -> f64 {
+    if f.nc == 1 { return 0.0 }
+    m.nf(face).cmpt(k).abs()
+}
+
+/// Mirror of the internal value at a symmetry face: `v - 2 n (n & v)`.
+priv fn sym_reflect(f: hemofoam.fields.VolField, m: hemofoam.mesh.Mesh, face: u64, k: u64) -> f64 {
+    let cell = m.owner[face]
+    if f.nc == 1 { return f.c[0][cell] }
+    let n = m.nf(face)
+    let v = hemofoam.fields.V3 { x: f.c[0][cell], y: f.c[1][cell], z: f.c[2][cell] }
+    let nv = n.dot(v)
+    v.cmpt(k) - 2.0 * n.cmpt(k) * nv
+}
+
+/// Coefficients of patch `p`, boundary face `face` (global label), component `k`.
+pub fn bc_coeffs(f: hemofoam.fields.VolField, m: hemofoam.mesh.Mesh, p: u64, face: u64, k: u64) -> BcCoeffs {
+    let bf = face - m.n_internal
+    let dc = m.delta_coeffs[face]
+    match f.bc[p] {
+        .FixedValue | .NoSlip | .Calculated => BcCoeffs { vic: 0.0, vbc: f.b[k][bf], gic: -dc, gbc: dc * f.b[k][bf] }
+        .ZeroGradient | .Extrapolated => BcCoeffs { vic: 1.0, vbc: 0.0, gic: 0.0, gbc: 0.0 }
+        .FixedGradient | .FixedFluxPressure => BcCoeffs { vic: 1.0, vbc: f.g[k][bf] / dc, gic: 0.0, gbc: f.g[k][bf] }
+        .Symmetry => {
+            let d = sym_diag(f, m, face, k)
+            let cell = m.owner[face]
+            let inf = f.c[k][cell]
+            let vic = 1.0 - d
+            let value = 0.5 * (inf + sym_reflect(f, m, face, k))
+            let sngrad = (sym_reflect(f, m, face, k) - inf) * (dc / 2.0)
+            let gic = -dc * d
+            BcCoeffs { vic, vbc: value - vic * inf, gic, gbc: sngrad - gic * inf }
+        }
+        .Empty => BcCoeffs { vic: 0.0, vbc: 0.0, gic: 0.0, gbc: 0.0 }
+    }
+}
+
+/// `correctBoundaryConditions()`: update the patch values from the internal field.
+pub fn correct_bcs(mut f: hemofoam.fields.VolField, m: hemofoam.mesh.Mesh) {
+    for p in 0..m.patches.len() {
+        let kind = f.bc[p]
+        let start = m.patches[p].start
+        let size = m.patches[p].size
+        if kind == hemofoam.fields.Bc.ZeroGradient || kind == hemofoam.fields.Bc.Extrapolated {
+            for k in 0..f.nc {
+                for i in 0..size {
+                    let face = start + i
+                    f.b[k][face - m.n_internal] = f.c[k][m.owner[face]]
+                }
+            }
+        } else if kind == hemofoam.fields.Bc.FixedGradient || kind == hemofoam.fields.Bc.FixedFluxPressure {
+            for k in 0..f.nc {
+                for i in 0..size {
+                    let face = start + i
+                    let bf = face - m.n_internal
+                    f.b[k][bf] = f.c[k][m.owner[face]] + f.g[k][bf] / m.delta_coeffs[face]
+                }
+            }
+        } else if kind == hemofoam.fields.Bc.NoSlip {
+            for k in 0..f.nc {
+                for i in 0..size { f.b[k][start + i - m.n_internal] = 0.0 }
+            }
+        } else if kind == hemofoam.fields.Bc.Symmetry {
+            // evaluate all components from the old internal values before writing
+            let vals: Vec<Vec<f64>> = []
+            for k in 0..f.nc {
+                let v: Vec<f64> = Vec.with_capacity(size)
+                for i in 0..size {
+                    let face = start + i
+                    v.push(0.5 * (f.c[k][m.owner[face]] + sym_reflect(f, m, face, k)))
+                }
+                vals.push(v)
+            }
+            for k in 0..f.nc {
+                for i in 0..size { f.b[k][start + i - m.n_internal] = vals[k][i] }
+            }
+        }
+    }
+}
+
+/// Surface-normal gradient at a boundary face.
+pub fn sn_grad(f: hemofoam.fields.VolField, m: hemofoam.mesh.Mesh, p: u64, face: u64, k: u64) -> f64 {
+    let bf = face - m.n_internal
+    match f.bc[p] {
+        .ZeroGradient | .Extrapolated | .Empty => 0.0
+        .FixedGradient | .FixedFluxPressure => f.g[k][bf]
+        .Symmetry => (sym_reflect(f, m, face, k) - f.c[k][m.owner[face]]) * (m.delta_coeffs[face] / 2.0)
+        _ => m.delta_coeffs[face] * (f.b[k][bf] - f.c[k][m.owner[face]])
+    }
+}
+
+/// `fvPatchField::fixesValue()` of patch `p`.
+pub fn fixes_value(f: hemofoam.fields.VolField, p: u64) -> bool { hemofoam.fields.bc_fixes_value(f.bc[p]) }
+
+/// OpenFOAM's `needReference()`: no patch fixes the level of the field.
+pub fn need_reference(f: hemofoam.fields.VolField, m: hemofoam.mesh.Mesh) -> bool {
+    for p in 0..m.patches.len() {
+        if m.patches[p].size > 0 && fixes_value(f, p) { return false }
+    }
+    true
+}

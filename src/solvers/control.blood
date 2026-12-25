@@ -1,0 +1,105 @@
+/// Case controls: `system/controlDict` time settings, `fvSchemes`, `fvSolution`.
+namespace hemofoam.solvers
+
+@derive(Copy, Eq)
+pub enum WriteControl {
+    TimeStep
+    RunTime
+}
+
+pub struct TimeControls {
+    start_time: f64
+    start_name: str
+    end_time: f64
+    delta_t: f64
+    write_control: WriteControl
+    write_interval: f64
+    write_precision: u64
+    time_precision: u64
+}
+
+priv fn is_time_name(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let c = s.byte(0)
+    if !((c >= '0' && c <= '9') || c == '-' || c == '.') { return false }
+    (try std.num.parse_f64(s)).is_ok()
+}
+
+/// Time directories of a case, sorted by value.
+pub fn time_dirs(case_dir: str) -> Vec<str> needs { std.sys.Fs } fails { hemofoam.io.FoamError } {
+    let entries = std.sys.Fs.list(case_dir) catch {
+        std.sys.IoError { .. } => fail hemofoam.io.FoamError { msg: "cannot list $case_dir" },
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if is_time_name(e.name) { names.push(e.name.clone()) }
+    }
+    names.sort_by { a, b => cmp_time(a, b) }
+    names
+}
+
+pub fn read_time_controls(case_dir: str) -> TimeControls needs { std.sys.Fs } fails { hemofoam.io.FoamError } {
+    let cd = hemofoam.io.read_dict(std.path.join(case_dir, "system/controlDict"))?
+    let start_from = cd.word_or("startFrom", "startTime")?
+    let start_name: str = "0"
+    if start_from == "startTime" {
+        let t = cd.toks("startTime")?
+        if t.len() == 0 { fail hemofoam.io.FoamError { msg: "controlDict: startTime has no value" } }
+        start_name = hemofoam.io.tok_text(t[0])
+        // a time directory may spell the value differently (0 vs 0.0): match by value
+        let v = cd.scalar("startTime")?
+        for d in time_dirs(case_dir)? {
+            if (std.num.parse_f64(d) ?? -1.0) == v { start_name = d.clone() }
+        }
+    } else if start_from == "latestTime" || start_from == "firstTime" {
+        let dirs = time_dirs(case_dir)?
+        if dirs.len() == 0 { fail hemofoam.io.FoamError { msg: "no time directories in $case_dir" } }
+        start_name = if start_from == "latestTime" { dirs[dirs.len() - 1].clone() } else { dirs[0].clone() }
+    } else {
+        fail hemofoam.io.FoamError { msg: "controlDict: startFrom $start_from is not supported" }
+    }
+    let stop_at = cd.word_or("stopAt", "endTime")?
+    if stop_at != "endTime" { fail hemofoam.io.FoamError { msg: "controlDict: stopAt $stop_at is not supported (endTime)" } }
+    let wc = cd.word_or("writeControl", "timeStep")?
+    let write_control = if wc == "timeStep" { WriteControl.TimeStep } else if wc == "runTime" || wc == "adjustableRunTime" { WriteControl.RunTime } else {
+        fail hemofoam.io.FoamError { msg: "controlDict: writeControl $wc is not supported (timeStep, runTime)" }
+    }
+    let wf = cd.word_or("writeFormat", "ascii")?
+    if wf != "ascii" { fail hemofoam.io.FoamError { msg: "controlDict: writeFormat $wf is not supported yet (ascii)" } }
+    let tf = cd.word_or("timeFormat", "general")?
+    if tf != "general" { fail hemofoam.io.FoamError { msg: "controlDict: timeFormat $tf is not supported (general)" } }
+    if cd.switch_or("adjustTimeStep", false)? {
+        fail hemofoam.io.FoamError { msg: "controlDict: adjustTimeStep is not supported by icoFoam" }
+    }
+    TimeControls {
+        start_time: std.num.parse_f64(start_name) ?? 0.0,
+        start_name,
+        end_time: cd.scalar("endTime")?,
+        delta_t: cd.scalar("deltaT")?,
+        write_control,
+        write_interval: cd.scalar("writeInterval")?,
+        write_precision: cd.label_or("writePrecision", 6)?.to_u64(),
+        time_precision: cd.label_or("timePrecision", 6)?.to_u64(),
+    }
+}
+
+/// Look up a scheme entry (`div(phi,U)`), falling back to `default`, as words.
+pub fn scheme_words(d: hemofoam.io.Dict, section: str, key: str) -> Vec<str> fails { hemofoam.io.FoamError } {
+    let sec = d.sub(section)?
+    let toks = if sec.has(key) { sec.toks(key)? } else if sec.has("default") { sec.toks("default")? } else {
+        fail hemofoam.io.FoamError { msg: "fvSchemes: no $section entry for $key and no default" }
+    }
+    let out: Vec<str> = []
+    for t in toks { out.push(hemofoam.io.tok_text(t)) }
+    if out.len() > 0 && out[0] == "none" { fail hemofoam.io.FoamError { msg: "fvSchemes: $section $key is not specified (default none)" } }
+    out
+}
+
+/// Words of a scheme entry joined by spaces, for messages.
+pub fn joined(w: Vec<str>) -> str { std.text.join(w, " ") }
+
+priv fn cmp_time(a: str, b: str) -> Ordering {
+    let x = std.num.parse_f64(a) ?? 0.0
+    let y = std.num.parse_f64(b) ?? 0.0
+    if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { Ordering.Equal }
+}

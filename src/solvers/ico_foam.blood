@@ -1,6 +1,337 @@
-/// icoFoam: transient incompressible laminar Navier-Stokes, PISO.
+/// icoFoam: transient incompressible laminar Navier-Stokes, PISO, as in OpenFOAM v2606
+/// `applications/solvers/incompressible/icoFoam/icoFoam.C`.
 namespace hemofoam.solvers
 
+pub struct PisoControls {
+    n_correctors: u64 = 1
+    n_non_orth: u64 = 0
+    momentum_predictor: bool = true
+    p_ref_cell: u64 = 0
+    p_ref_value: f64 = 0.0
+}
+
+/// How the laplacian and its snGrad are discretised.
+pub struct LaplacianScheme {
+    /// Delta coefficients of the snGrad scheme on internal faces.
+    dcoef: Vec<f64>
+}
+
+priv fn out(mut log: str, s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+    log.push(s)
+}
+
+priv fn laplacian_scheme(m: hemofoam.mesh.Mesh, schemes: hemofoam.io.Dict, key: str) -> LaplacianScheme fails { hemofoam.io.FoamError } {
+    let w = scheme_words(schemes, "laplacianSchemes", key)?
+    if w.len() < 3 || w[0] != "Gauss" || w[1] != "linear" {
+        fail hemofoam.io.FoamError { msg: "laplacian scheme '${joined(w)}' for $key is not supported (Gauss linear orthogonal|uncorrected)" }
+    }
+    let sn = w[2]
+    if sn == "orthogonal" { return LaplacianScheme { dcoef: m.delta_coeffs.clone() } }
+    if sn == "uncorrected" { return LaplacianScheme { dcoef: m.nonorth_delta_coeffs() } }
+    if sn == "corrected" || sn == "limited" {
+        // the explicit non-orthogonal correction vanishes on orthogonal meshes
+        if max_non_orth(m) < 1.0e-6 { return LaplacianScheme { dcoef: m.nonorth_delta_coeffs() } }
+    }
+    fail hemofoam.io.FoamError { msg: "snGrad scheme $sn for $key is not supported on this mesh (orthogonal, uncorrected; corrected only on orthogonal meshes)" }
+}
+
+/// Largest `1 - cos` of the angle between face normal and cell-centre line.
+priv fn max_non_orth(m: hemofoam.mesh.Mesh) -> f64 {
+    let worst: f64 = 0.0
+    for f in 0..m.n_internal {
+        let d = m.cc[m.neighbour[f]].sub(m.cc[m.owner[f]])
+        let c = d.dot(m.sf[f]) / (d.mag() * m.mag_sf[f])
+        worst = worst.max(1.0 - c)
+    }
+    worst
+}
+
+priv fn check_schemes(schemes: hemofoam.io.Dict) -> str fails { hemofoam.io.FoamError } {
+    let ddt = scheme_words(schemes, "ddtSchemes", "ddt(U)")?
+    if ddt[0] != "Euler" { fail hemofoam.io.FoamError { msg: "ddt scheme ${joined(ddt)} is not supported by icoFoam (Euler)" } }
+    let grad = scheme_words(schemes, "gradSchemes", "grad(p)")?
+    if grad.len() < 2 || grad[0] != "Gauss" || grad[1] != "linear" {
+        fail hemofoam.io.FoamError { msg: "grad scheme ${joined(grad)} is not supported (Gauss linear)" }
+    }
+    let interp = scheme_words(schemes, "interpolationSchemes", "interpolate(HbyA)")?
+    if interp[0] != "linear" { fail hemofoam.io.FoamError { msg: "interpolation scheme ${joined(interp)} is not supported (linear)" } }
+    let div = scheme_words(schemes, "divSchemes", "div(phi,U)")?
+    if div.len() < 2 || div[0] != "Gauss" {
+        fail hemofoam.io.FoamError { msg: "div(phi,U) scheme ${joined(div)} is not supported (Gauss linear, Gauss upwind)" }
+    }
+    if div[1] != "linear" && div[1] != "upwind" {
+        fail hemofoam.io.FoamError { msg: "div(phi,U) interpolation ${div[1]} is not supported (linear, upwind)" }
+    }
+    div[1].clone()
+}
+
+priv fn read_piso(sol: hemofoam.io.Dict, m: hemofoam.mesh.Mesh, p: hemofoam.fields.VolField) -> PisoControls fails { hemofoam.io.FoamError } {
+    let d = if sol.has_dict("PISO") { sol.sub("PISO")? } else { hemofoam.io.Dict.empty() }
+    let c = PisoControls {
+        n_correctors: d.label_or("nCorrectors", 1)?.to_u64(),
+        n_non_orth: d.label_or("nNonOrthogonalCorrectors", 0)?.to_u64(),
+        momentum_predictor: d.switch_or("momentumPredictor", true)?,
+    }
+    if hemofoam.fv.need_reference(p, m) {
+        if d.has("pRefCell") {
+            let cell = d.label("pRefCell")?
+            if cell < 0 || cell.to_u64() >= m.n_cells { fail hemofoam.io.FoamError { msg: "PISO: pRefCell $cell out of range" } }
+            c.p_ref_cell = cell.to_u64()
+        } else if d.has("pRefPoint") {
+            fail hemofoam.io.FoamError { msg: "PISO: pRefPoint is not supported, use pRefCell" }
+        } else {
+            fail hemofoam.io.FoamError { msg: "PISO: unable to set reference cell for field p; please supply pRefCell" }
+        }
+        c.p_ref_value = d.scalar("pRefValue")?
+    }
+    c
+}
+
+priv fn solver_dict(sol: hemofoam.io.Dict, name: str) -> hemofoam.linalg.SolverControls fails { hemofoam.io.FoamError } {
+    let solvers = sol.sub("solvers")?
+    if !solvers.has_dict(name) { fail hemofoam.io.FoamError { msg: "fvSolution: no solver settings for $name" } }
+    hemofoam.linalg.controls_from_dict(solvers.sub(name)?)?
+}
+
+/// Write U, p and phi (and `uniform/time`) into the time directory `name`.
+priv fn write_time(case_dir: str, name: str, t: f64, index: u64, dt: f64, m: hemofoam.mesh.Mesh, u: hemofoam.fields.VolField, p: hemofoam.fields.VolField, phi: hemofoam.fields.SurfField, prec: u64) needs { std.sys.Fs } fails { hemofoam.io.FoamError } {
+    let dir = std.path.join(case_dir, name)
+    let udir = std.path.join(dir, "uniform")
+    std.sys.Fs.make_dir_all(udir) catch {
+        std.sys.IoError { .. } => fail hemofoam.io.FoamError { msg: "cannot create $udir" },
+    }
+    hemofoam.fields.write_text_file(std.path.join(dir, "U"), hemofoam.fields.vol_field_text(u, m, name, prec))?
+    hemofoam.fields.write_text_file(std.path.join(dir, "p"), hemofoam.fields.vol_field_text(p, m, name, prec))?
+    hemofoam.fields.write_text_file(std.path.join(dir, "phi"), hemofoam.fields.surf_field_text(phi, m, name, prec))?
+    let ts = hemofoam.io.file_header("dictionary", "$name/uniform", "time")
+    ts.push("\n")
+    hemofoam.io.push_keyword(mut ts, 0, "value")
+    ts.push("${hemofoam.io.fmt_g(t, 18)};\n\n")
+    hemofoam.io.push_keyword(mut ts, 0, "name")
+    ts.push("\"$name\";\n\n")
+    hemofoam.io.push_keyword(mut ts, 0, "index")
+    ts.push("$index;\n\n")
+    hemofoam.io.push_keyword(mut ts, 0, "deltaT")
+    ts.push("${hemofoam.io.fmt_g(dt, 6)};\n\n")
+    hemofoam.io.push_keyword(mut ts, 0, "deltaT0")
+    ts.push("${hemofoam.io.fmt_g(dt, 6)};\n\n\n")
+    ts.push(hemofoam.io.END_LINE)
+    hemofoam.fields.write_text_file(std.path.join(udir, "time"), ts)?
+}
+
+priv fn seconds(ns: u64) -> str {
+    let s = (ns / 10_000_000).to_f64() / 100.0
+    hemofoam.io.fmt_g(s, 6)
+}
+
 pub fn ico_foam(case_dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { hemofoam.io.FoamError, std.sys.IoError } {
-    fail hemofoam.io.FoamError { msg: "icoFoam is not implemented yet ($case_dir)" }
+    let t_start = std.sys.Clock.now()
+    let log: str = ""
+    out(mut log, "hemoFoam icoFoam (OpenFOAM v2606 icoFoam algorithm)\nCase   : $case_dir\n\n")?
+    out(mut log, "Create time\n\n")?
+    let tc = read_time_controls(case_dir)?
+    out(mut log, "Create mesh for time = ${tc.start_name}\n\n")?
+    let m = hemofoam.mesh.read_mesh(case_dir)?
+    let ad = hemofoam.linalg.LduAddr.from_mesh(m)
+    out(mut log, "\nPISO: Operating solver in PISO mode\n\n")?
+    let schemes = hemofoam.io.read_dict(std.path.join(case_dir, "system/fvSchemes"))?
+    let sol = hemofoam.io.read_dict(std.path.join(case_dir, "system/fvSolution"))?
+    let div_scheme = check_schemes(schemes)?
+    let lap_u = laplacian_scheme(m, schemes, "laplacian(nu,U)")?
+    let lap_p = laplacian_scheme(m, schemes, "laplacian((1|A(U)),p)")?
+    out(mut log, "Reading transportProperties\n\n")?
+    let tp = hemofoam.io.read_dict(std.path.join(case_dir, "constant/transportProperties"))?
+    let nu = tp.scalar("nu")?
+    let tdir = std.path.join(case_dir, tc.start_name)
+    out(mut log, "Reading field p\n\n")?
+    let p = hemofoam.fields.read_vol_field(tdir, "p", m)?
+    if p.nc != 1 { fail hemofoam.io.FoamError { msg: "p must be a volScalarField" } }
+    out(mut log, "Reading field U\n\n")?
+    let u = hemofoam.fields.read_vol_field(tdir, "U", m)?
+    if u.nc != 3 { fail hemofoam.io.FoamError { msg: "U must be a volVectorField" } }
+    out(mut log, "Reading/calculating face flux field phi\n\n")?
+    let phi_path = std.path.join(tdir, "phi")
+    let phi = hemofoam.fields.SurfField { name: "phi", dims: "[0 3 -1 0 0 0 0]", v: [] }
+    if std.sys.Fs.exists(phi_path) ?? false {
+        phi.v = hemofoam.fields.read_surface_scalar(phi_path, m)?
+    } else {
+        phi.v = hemofoam.fv.fvc_flux(m, u)
+    }
+    let piso = read_piso(sol, m, p)?
+    let u_ctrl = solver_dict(sol, "U")?
+    let p_ctrl = solver_dict(sol, "p")?
+    let pf_ctrl = if sol.sub("solvers")?.has_dict("pFinal") { solver_dict(sol, "pFinal")? } else { p_ctrl.clone() }
+    let nu_f = hemofoam.fv.uniform_faces(m, nu)
+    let need_ref = hemofoam.fv.need_reference(p, m)
+
+    out(mut log, "\nStarting time loop\n\n")?
+    let dt = tc.delta_t
+    let t = tc.start_time
+    let index: u64 = 0
+    let cumulative: f64 = 0.0
+    let last_write: u64 = 0
+    while t < tc.end_time - 0.5 * dt {
+        t += dt
+        index += 1
+        let tname = hemofoam.io.fmt_g(t, tc.time_precision)
+        out(mut log, "Time = $tname\n\n")?
+        let u_old = u.clone()
+        let phi_old = phi.v.clone()
+
+        // CourantNo.H
+        let sum_phi = hemofoam.fv.surface_sum_mag(m, phi.v)
+        let co_max: f64 = 0.0
+        let sp: f64 = 0.0
+        let sv: f64 = 0.0
+        for c in 0..m.n_cells {
+            co_max = co_max.max(sum_phi[c] / m.vol[c])
+            sp += sum_phi[c]
+            sv += m.vol[c]
+        }
+        co_max = 0.5 * co_max * dt
+        let co_mean = 0.5 * (sp / sv) * dt
+        out(mut log, "Courant Number mean: ${hemofoam.io.fmt_g(co_mean, 6)} max: ${hemofoam.io.fmt_g(co_max, 6)}\n")?
+
+        // UEqn = ddt(U) + div(phi, U) - laplacian(nu, U)
+        let ueqn = hemofoam.fv.fvm_ddt_euler(m, 3, u_old.c, dt)
+        let w = hemofoam.fv.scheme_weights(m, div_scheme, phi.v)?
+        ueqn.add(hemofoam.fv.fvm_div(m, ad, phi.v, u, w))
+        ueqn.subtract(hemofoam.fv.fvm_laplacian(m, ad, nu_f, u, lap_u.dcoef))
+
+        if piso.momentum_predictor {
+            let gp = hemofoam.fv.fvc_grad(m, p)
+            let neg: Vec<Vec<f64>> = []
+            for k in 0..3 {
+                let v: Vec<f64> = Vec.with_capacity(m.n_cells)
+                for c in 0..m.n_cells { v.push(-gp[k][c]) }
+                neg.push(v)
+            }
+            let ueq2 = ueqn.clone()
+            ueq2.eq_field(m, neg)
+            let l = ueq2.solve(m, ad, mut u, u_ctrl)?
+            out(mut log, l)?
+        }
+
+        // PISO loop
+        for corr in 1..piso.n_correctors + 1 {
+            let a = ueqn.a_field(m, "A(U)")
+            let rau = hemofoam.fields.VolField.extrapolated("rAU", "[0 0 1 0 0 0 0]", 1, m)
+            for c in 0..m.n_cells { rau.c[0][c] = 1.0 / a.c[0][c] }
+            for i in 0..m.n_boundary() { rau.b[0][i] = 1.0 / a.b[0][i] }
+            let h = ueqn.h_field(m, ad, u, "H(U)")
+            let hbya = hemofoam.fields.VolField.extrapolated("HbyA", u.dims, 3, m)
+            for k in 0..3 {
+                for c in 0..m.n_cells { hbya.c[k][c] = rau.c[0][c] * h.c[k][c] }
+                for i in 0..m.n_boundary() { hbya.b[k][i] = rau.b[0][i] * h.b[k][i] }
+            }
+            // constrainHbyA
+            for q in 0..m.patches.len() {
+                if !hemofoam.fields.bc_assignable(u.bc[q]) {
+                    for i in 0..m.patches[q].size {
+                        let bf = m.patches[q].start + i - m.n_internal
+                        for k in 0..3 { hbya.b[k][bf] = u.b[k][bf] }
+                    }
+                }
+            }
+            let rau_f = hemofoam.fv.interpolate(m, rau, 0)
+            let dcorr = hemofoam.fv.ddt_corr(m, u_old, phi_old, dt)
+            let phi_hbya = hemofoam.fv.fvc_flux(m, hbya)
+            for f in 0..m.n_faces { phi_hbya[f] = phi_hbya[f] + rau_f[f] * dcorr[f] }
+            adjust_phi(m, mut phi_hbya, u, need_ref)?
+            constrain_pressure(m, mut p, u, phi_hbya, rau)
+
+            for nonorth in 1..piso.n_non_orth + 2 {
+                let peqn = hemofoam.fv.fvm_laplacian(m, ad, rau_f, p, lap_p.dcoef)
+                let divp = hemofoam.fv.fvc_div(m, phi_hbya)
+                for c in 0..m.n_cells { peqn.source[0][c] += m.vol[c] * divp[c] }
+                if need_ref { peqn.set_reference(piso.p_ref_cell, piso.p_ref_value) }
+                let final_inner = corr == piso.n_correctors && nonorth == piso.n_non_orth + 1
+                let ctrl = if final_inner { pf_ctrl.clone() } else { p_ctrl.clone() }
+                let l = peqn.solve(m, ad, mut p, ctrl)?
+                out(mut log, l)?
+                if nonorth == piso.n_non_orth + 1 {
+                    let fl = peqn.flux(m, ad, p)
+                    for f in 0..m.n_faces { phi.v[f] = phi_hbya[f] - fl[f] }
+                }
+            }
+
+            // continuityErrs.H
+            let cont = hemofoam.fv.fvc_div(m, phi.v)
+            let mag_cont: Vec<f64> = Vec.with_capacity(m.n_cells)
+            for c in 0..m.n_cells { mag_cont.push(cont[c].abs()) }
+            let sum_local = dt * hemofoam.fv.weighted_average(m, mag_cont)
+            let global = dt * hemofoam.fv.weighted_average(m, cont)
+            cumulative += global
+            out(mut log, "time step continuity errors : sum local = ${hemofoam.io.fmt_g(sum_local, 6)}, global = ${hemofoam.io.fmt_g(global, 6)}, cumulative = ${hemofoam.io.fmt_g(cumulative, 6)}\n")?
+
+            // U = HbyA - rAU*grad(p)
+            let gp = hemofoam.fv.fvc_grad(m, p)
+            for k in 0..3 {
+                for c in 0..m.n_cells { u.c[k][c] = hbya.c[k][c] - rau.c[0][c] * gp[k][c] }
+            }
+            hemofoam.fv.correct_bcs(mut u, m)
+        }
+
+        let write_now = if tc.write_control == WriteControl.TimeStep {
+            index % tc.write_interval.to_u64() == 0
+        } else {
+            let wi = (((t - tc.start_time) + 0.5 * dt) / tc.write_interval).to_u64()
+            let due = wi > last_write
+            if due { last_write = wi }
+            due
+        }
+        if write_now { write_time(case_dir, tname, t, index, dt, m, u, p, phi, tc.write_precision)? }
+        let el = std.sys.Clock.now() - t_start
+        out(mut log, "ExecutionTime = ${seconds(el)} s  ClockTime = ${(el / 1_000_000_000)} s\n\n")?
+    }
+    out(mut log, "End\n\n")?
+}
+
+/// `adjustPhi`: scale the adjustable outflow so the boundary fluxes balance (closed domains with
+/// a pressure reference only).
+priv fn adjust_phi(m: hemofoam.mesh.Mesh, mut phi: Vec<f64>, u: hemofoam.fields.VolField, need_ref: bool) fails { hemofoam.io.FoamError } {
+    if !need_ref { return }
+    let mass_in: f64 = 0.0
+    let fixed_out: f64 = 0.0
+    let adj_out: f64 = 0.0
+    for q in 0..m.patches.len() {
+        if m.is_empty_patch(q) { continue }
+        let fixed = hemofoam.fields.bc_fixes_value(u.bc[q])
+        for i in 0..m.patches[q].size {
+            let v = phi[m.patches[q].start + i]
+            if v < 0.0 { mass_in -= v } else if fixed { fixed_out += v } else { adj_out += v }
+        }
+    }
+    let total: f64 = 1.0e-300
+    // OpenFOAM's sum(mag(phi)) covers the internal faces only
+    for f in 0..m.n_internal { total += phi[f].abs() }
+    let corr: f64 = 1.0
+    if adj_out.abs() > 1.0e-300 && adj_out.abs() / total > 1.0e-15 {
+        corr = (mass_in - fixed_out) / adj_out
+    } else if (fixed_out - mass_in).abs() / total > 1.0e-8 {
+        fail hemofoam.io.FoamError { msg: "Continuity error cannot be removed by adjusting the outflow (in $mass_in, fixed out $fixed_out)" }
+    }
+    for q in 0..m.patches.len() {
+        if m.is_empty_patch(q) || hemofoam.fields.bc_fixes_value(u.bc[q]) { continue }
+        for i in 0..m.patches[q].size {
+            let f = m.patches[q].start + i
+            if phi[f] > 0.0 { phi[f] *= corr }
+        }
+    }
+}
+
+/// `constrainPressure`: set the gradient of `fixedFluxPressure` patches from the flux.
+priv fn constrain_pressure(m: hemofoam.mesh.Mesh, mut p: hemofoam.fields.VolField, u: hemofoam.fields.VolField, phi_hbya: Vec<f64>, rau: hemofoam.fields.VolField) {
+    for q in 0..m.patches.len() {
+        if p.bc[q] != hemofoam.fields.Bc.FixedFluxPressure { continue }
+        for i in 0..m.patches[q].size {
+            let f = m.patches[q].start + i
+            let bf = f - m.n_internal
+            let s = m.sf[f]
+            let sfu = s.x * u.b[0][bf] + s.y * u.b[1][bf] + s.z * u.b[2][bf]
+            p.g[0][bf] = (phi_hbya[f] - sfu) / (m.mag_sf[f] * rau.b[0][bf])
+        }
+    }
+    hemofoam.fv.correct_bcs(mut p, m)
 }
