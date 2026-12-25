@@ -1,162 +1,134 @@
 # hemoFoam
 
-An OpenFOAM-compatible finite-volume CFD solver written in
-[Blood](https://github.com/anomalyco/blood). The first solver is a
-line-by-line reimplementation of OpenFOAM's `icoFoam` (ESI OpenFOAM v2606):
-transient, incompressible, laminar, PISO.
+What happens if you rewrite one OpenFOAM solver, line by line, in a brand-new
+programming language, and then race the two against each other?
 
-"Compatible" means case-compatible: hemoFoam reads an unmodified OpenFOAM case
-directory and writes time directories that OpenFOAM utilities and ParaView
-read as if OpenFOAM had written them.
+hemoFoam is OpenFOAM's `icoFoam` (the solver for laminar, incompressible,
+time-dependent flow) re-implemented in [Blood](https://github.com/anomalyco/blood),
+a young systems language that promises C-like speed with bounds-checked
+safety. The reference is ESI OpenFOAM v2606. It is a small side-by-side
+experiment, not a CFD package: one solver, one kind of case, measured
+carefully.
 
-## Status
+## The result in one picture
 
-Works:
+![OpenFOAM and hemoFoam velocity fields for the lid-driven cavity, and their difference, which is zero everywhere](docs/img/cavity.png)
 
-- Reading `constant/polyMesh` (`points`, `faces`, `owner`, `neighbour`,
-  `boundary`; ASCII), `system/controlDict`, `fvSchemes`, `fvSolution`,
-  `constant/transportProperties`, `0/U`, `0/p`. The dictionary parser handles
-  `$macro` substitution, `{$p; relTol 0;}` dictionary merges, regex keys
-  (`"(U|k)"`) and comments.
-- Mesh geometry exactly as OpenFOAM computes it (face centres and areas by
-  triangle decomposition, cell centres and volumes by pyramid decomposition,
-  weights, delta coefficients).
-- Boundary conditions: `fixedValue`, `zeroGradient`, `noSlip`, `empty`,
-  `symmetry`/`symmetryPlane`, `fixedGradient`, `fixedFluxPressure`,
-  `calculated`.
-- Schemes: `Euler` ddt; `Gauss linear` and `Gauss upwind` for `div(phi,U)`;
-  `Gauss linear` gradient; `Gauss linear orthogonal|uncorrected` laplacian
-  (`corrected` is accepted on orthogonal meshes, where it is identical);
-  `linear` interpolation.
-- Linear solvers: `PCG` (DIC, diagonal, none), `PBiCGStab` (DILU, DIC,
-  diagonal, none), `smoothSolver` (`GaussSeidel`, `symGaussSeidel`), with
-  `tolerance`, `relTol`, `maxIter`, `minIter`, `nSweeps` and OpenFOAM's
-  residual normalisation.
-- `icoFoam`: PISO with `nCorrectors`, `nNonOrthogonalCorrectors`,
-  `momentumPredictor`, `pRefCell`/`pRefValue`, `ddtCorr` (Rhie-Chow style
-  flux correction), `constrainHbyA`, `adjustPhi`, `constrainPressure`, Courant
-  number and continuity error output in the `log.icoFoam` format.
-- Output: `U`, `p`, `phi` and `uniform/time` per write time
-  (`writeControl timeStep|runTime`, `writePrecision`, `timePrecision`), ASCII.
+The lid-driven cavity is a square box full of fluid whose top wall slides to
+the right. A big vortex forms. Both programs read the same unmodified OpenFOAM
+case and write their results in OpenFOAM's file format. The files hemoFoam
+writes are **byte-for-byte identical** to OpenFOAM's: every velocity, every
+pressure, every face flux, at every write time. The solver logs match line by
+line as well: residuals, iteration counts, Courant numbers, continuity errors.
+Only the timing lines differ.
 
-Scope is icoFoam and its comparison with OpenFOAM. Not yet: non-orthogonal
-correction on skewed meshes, binary/compressed I/O, cyclic/AMI patches. See
-[docs/next.md](docs/next.md).
+That works because hemoFoam does the same floating-point operations in the
+same order as OpenFOAM: same mesh geometry, same discretisation, same linear
+solvers, same summation order. Change the order of two additions and the last
+digits change, so this is a good test that nothing was skipped or
+approximated.
 
-## Validation against OpenFOAM v2606
+## Who is faster?
 
-`scripts/compare.sh` runs a case with OpenFOAM's `icoFoam` and with hemoFoam,
-then compares `U`, `p` and `phi` at every write time and the solver logs.
+Single core, Intel Coffee Lake, OpenFOAM v2606 from nixpkgs (`-O3`), hemoFoam
+built with `blood build --release --opt 3`:
 
-| Case | Cells | Steps | Max. relative field difference | Solver log |
-|---|---|---|---|---|
-| `cases/cavity` (tutorial) | 400 | 100 | 0 (files byte-identical) | identical |
-| cavity 200x200, dt 0.0004 | 40 000 | 100 | 0 | identical |
-
-The written files of the tutorial run (`U`, `p`, `phi`, `uniform/time` at 0.1
-to 0.5) are byte-identical to OpenFOAM's; the log matches line by line
-(residuals, iteration counts, Courant numbers, continuity errors) except for
-`ExecutionTime`. This is possible because hemoFoam performs the same floating
-point operations in the same order as OpenFOAM, which is built without FMA
-contraction; a different operation order would leave differences at the
-level of the solver tolerances.
-
-### Performance
-
-x86-64 (Intel Coffee Lake), hemoFoam built with `blood build --release --opt 3`,
-OpenFOAM v2606 from nixpkgs (`-O3`, serial). `ExecutionTime` of the last time
-step, runs interleaved:
-
-| Case | OpenFOAM icoFoam | hemoFoam, 1 thread | hemoFoam, default |
-|---|---|---|---|
-| `cases/cavity`, 400 cells, 100 steps | 0.08 s | 0.08 s | 0.08 s |
-| cavity 200x200, 40 000 cells, 100 steps | 51.4 s, 51.6 s | 56.4 s, 56.9 s | 50.4 s, 47.9 s |
-
-"default" solves Ux and Uy at the same time on two threads (`all { .. }` on
-Blood's task pool). The two are independent systems, so the results stay
-bit-identical; `BLOOD_THREADS=1` turns this off. Everything else is serial in
-both programs.
-
-Where the time goes, measured with `perf` on a 100x100 cavity (user cycles,
-single thread):
-
-| | OpenFOAM | hemoFoam |
+| Case | OpenFOAM | hemoFoam |
 |---|---|---|
-| DIC preconditioner (PCG for p) | 6.35 G | 6.29 G |
-| symGaussSeidel (U) | 5.48 G | 5.57 G |
-| Amul | 2.98 G | 3.25 G |
-| total | 22.2 G | 23.8 G |
+| tutorial cavity, 20x20 cells, 100 steps | 0.08 s | 0.08 s |
+| cavity 200x200 (40 000 cells), 100 steps | 51.5 s | 56.6 s |
 
-The two programs spend their time in the same kernels, at the same speed.
-These kernels are recurrences: in a DIC or Gauss-Seidel sweep every cell
-needs the finished value of its neighbour, so the CPU waits on
-load-multiply-subtract chains, and neither SIMD nor more cores help without
-changing the algorithm. Blood runs that chain as fast as C (6.7 ns per cell
-for both sweeps, `clang -O3` and Blood measured on the same grid). Large
-speed-ups would need a different preconditioner or smoother, and then the
-iteration counts and results would no longer match OpenFOAM's. Details and
-the experiments that did not pay off: [docs/blood-notes.md](docs/blood-notes.md).
+On the small case they tie; on the big one OpenFOAM wins by about 10%. A
+profile shows why the race is this close:
 
-## Install Blood
+![Bar chart: CPU cycles per kernel. DIC preconditioner 6.3 vs 6.3, Gauss-Seidel 5.5 vs 5.6, matrix product 3.0 vs 3.2, everything else 7.4 vs 8.7 billion cycles](docs/img/kernels.png)
 
-hemoFoam is developed with Blood 0.0.22 and clang 21.
+Both programs spend about two thirds of their time in the same three loops,
+and run them at the same speed. The two big ones are sweeps (the DIC
+preconditioner of the pressure solver and the Gauss-Seidel smoother for the
+velocity) where every cell needs the freshly computed value of its neighbour.
+The CPU mostly waits for that chain of load, multiply and subtract, and C++
+and Blood wait equally long. In a separate microbenchmark the DIC sweep takes
+6.7 ns per cell in C (`clang -O3`) and in Blood, with the same checksum.
+hemoFoam's small deficit is in "everything else": building the matrices and
+temporary fields, where OpenFOAM's code is more tuned.
 
-```sh
-scripts/install-blood.sh            # installs into ~/.blood, no root needed
-export PATH="$HOME/.blood/bin:$PATH"
-blood --version
-```
-
-On NixOS the script patches the prebuilt compiler to the nixpkgs glibc,
-rebuilds the standard library store and links clang from nixpkgs; on other
-systems it runs the upstream installer. Details and pitfalls:
+So Blood's claim holds in this test: as fast as C, with every array access
+bounds-checked. It does not make an inherently sequential algorithm faster.
+Things tried that did not help are listed in
 [docs/blood-notes.md](docs/blood-notes.md).
 
-## Build and run
+## What hemoFoam can do
+
+- Reads an OpenFOAM case directory: `constant/polyMesh` (ASCII),
+  `system/controlDict`, `fvSchemes`, `fvSolution`,
+  `constant/transportProperties`, `0/U`, `0/p`, including `$macro`
+  substitution, `{ $p; relTol 0; }` dictionary merges and regex keys.
+- Boundary conditions `fixedValue`, `zeroGradient`, `noSlip`, `empty`,
+  `symmetry`, `fixedGradient`, `fixedFluxPressure`, `calculated`.
+- Schemes `Euler`; `Gauss linear` and `Gauss upwind` for convection;
+  `Gauss linear` gradient; `Gauss linear orthogonal|uncorrected` laplacian.
+- Linear solvers `PCG` (DIC, diagonal), `PBiCGStab` (DILU), `smoothSolver`
+  (`GaussSeidel`, `symGaussSeidel`) with OpenFOAM's tolerances and residual
+  normalisation.
+- The full icoFoam PISO loop, including the details that matter for identical
+  results (`ddtCorr`, `constrainHbyA`, `adjustPhi`, pressure reference).
+- Writes `U`, `p`, `phi` and `uniform/time` in OpenFOAM's ASCII format, so
+  ParaView and OpenFOAM tools read the results.
+
+Not supported: non-orthogonal correction on skewed meshes, binary files,
+cyclic patches. See [docs/next.md](docs/next.md).
+
+## Try it
+
+Install Blood (into `~/.blood`, no root needed; on NixOS the script patches
+the prebuilt compiler):
 
 ```sh
-blood test                                    # unit tests (dictionary, mesh, fields, solvers)
+scripts/install-blood.sh
+export PATH="$HOME/.blood/bin:$PATH"
+```
+
+Build, test and run the cavity:
+
+```sh
+blood test
 blood build --release --opt 3 -o build/hemofoam
 
 cp -r cases/cavity /tmp/cavity
 build/hemofoam icoFoam -case /tmp/cavity | tee /tmp/cavity/log.icoFoam
+touch /tmp/cavity/case.foam               # open this file in ParaView
 ```
 
-Other applications:
+Race it against OpenFOAM (needs the `openfoam` command of OpenFOAM v2606):
 
 ```sh
-build/hemofoam checkMesh -case DIR                     # mesh statistics
-build/hemofoam foamCompare -case REF -against TEST     # field differences per time
-build/hemofoam foamFormat -case DIR -time T -field U   # read and rewrite a field
+scripts/compare.sh                         # cavity in a temporary directory
+scripts/compare.sh path/to/case work/dir   # any icoFoam case
 ```
 
-Results open in ParaView like any OpenFOAM case (`touch case.foam`).
+The script runs both solvers on copies of the case and prints the largest
+field difference per time step, whether the logs match, and both run times.
+`scripts/plots.py` redraws the two figures above from such a run.
 
-## Compare with OpenFOAM
+Other commands: `hemofoam checkMesh -case DIR` (mesh statistics),
+`hemofoam foamCompare -case A -against B` (field differences).
 
-Needs the `openfoam` wrapper of OpenFOAM v2606 on `PATH`:
-
-```sh
-scripts/compare.sh                         # cases/cavity in a temporary directory
-scripts/compare.sh path/to/case work/dir   # any icoFoam case; runs blockMesh if needed
-```
-
-## Layout
+## Code layout
 
 ```
-src/io       tokenizer, dictionary parser, OpenFOAM file headers, %g formatting
+src/io       tokenizer, dictionary parser, file headers, %g number formatting
 src/mesh     polyMesh reader, geometry, checkMesh
-src/fields   vol/surface fields, read/write, foamCompare
-src/fv       boundary conditions, fvMatrix, fvm/fvc operators
-src/linalg   LDU matrix, PCG, PBiCGStab, smoothSolver, preconditioners
-src/solvers  controls, icoFoam
-cases/       cavity tutorial case
-tests/       mesh and field tests on the cavity case
-scripts/     install-blood.sh, compare.sh
-docs/        blood-notes.md, next.md
+src/fields   volume and surface fields, reading and writing, comparison
+src/fv       boundary conditions, fvMatrix, finite-volume operators
+src/linalg   LDU matrix, PCG, PBiCGStab, smoothSolver
+src/solvers  case controls, icoFoam
+cases/       the cavity tutorial case
+scripts/     install-blood.sh, compare.sh, plots.py
+docs/        blood-notes.md (working with Blood), next.md
 ```
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The cavity case under `cases/` comes from the
-OpenFOAM tutorials (GPL-3.0); see [cases/README.md](cases/README.md).
+MIT, see [LICENSE](LICENSE). The cavity case comes from the OpenFOAM
+tutorials (GPL-3.0); see [cases/README.md](cases/README.md).

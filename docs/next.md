@@ -16,11 +16,6 @@ here is implemented.
 
 ## Speed, keeping results bit-identical
 
-- The single-thread gap to OpenFOAM (about 7% of cycles) is in the code around
+- The single-core gap to OpenFOAM (about 7% of cycles) is in the code around
   the solvers: matrix assembly, boundary coefficients per face, temporary
   fields per time step. Reusing buffers across time steps is the main lever.
-- A 3D case would solve three velocity components concurrently (the code path
-  exists, no 3D case is validated yet); the pressure solve stays serial.
-- A parallel cell-based Amul is bit-identical, but at 10 000 cells one call
-  takes about 35 µs, close to the cost of handing work to the pool; only worth
-  trying on larger meshes.

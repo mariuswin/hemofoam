@@ -41,7 +41,7 @@ priv fn parse_args(a: Vec<str>) -> Args fails { hemofoam.io.FoamError } {
     out
 }
 
-priv fn run(a: Args) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { hemofoam.io.FoamError, std.sys.IoError } {
+priv fn run(a: Args) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { hemofoam.io.FoamError, std.sys.IoError } {
     if a.app == "icoFoam" {
         hemofoam.solvers.ico_foam(a.case_dir)?
     } else if a.app == "checkMesh" {
@@ -74,8 +74,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
         }
     }
     try {
-        // a worker pool for the independent velocity components (BLOOD_THREADS=1: one core)
-        provide { std.tasks.PoolTasks } { run(a)? }
+        run(a)?
         0
     } catch {
         hemofoam.io.FoamError { msg } => {
