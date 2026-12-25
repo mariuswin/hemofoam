@@ -1,0 +1,34 @@
+namespace hemofoam.tests
+
+test "cavity initial fields read" {
+    provide { std.sys.Host } {
+        let m = hemofoam.mesh.read_mesh(CAVITY)?
+        let u = hemofoam.fields.read_vol_field("cases/cavity/0", "U", m)?
+        assert u.nc == 3
+        assert u.dims == "[0 1 -1 0 0 0 0]"
+        assert u.bc[0] == hemofoam.fields.Bc.FixedValue
+        assert u.bc[1] == hemofoam.fields.Bc.NoSlip
+        assert u.bc[2] == hemofoam.fields.Bc.Empty
+        assert u.b[0][0] == 1.0
+        assert u.c[0][399] == 0.0
+        let p = hemofoam.fields.read_vol_field("cases/cavity/0", "p", m)?
+        assert p.nc == 1
+        assert p.bc[0] == hemofoam.fields.Bc.ZeroGradient
+    }
+}
+
+test "field written in OpenFOAM layout round-trips" {
+    provide { std.sys.Host } {
+        let m = hemofoam.mesh.read_mesh(CAVITY)?
+        let u = hemofoam.fields.read_vol_field("cases/cavity/0", "U", m)?
+        for i in 0..m.n_cells { u.c[0][i] = i.to_f64() * 0.001 }
+        let text = hemofoam.fields.vol_field_text(u, m, "0.5", 6)
+        assert text.contains("internalField   nonuniform List<vector> \n400\n(\n(0 0 0)\n(0.001 0 0)\n")
+        assert text.contains("    movingWall\n    {\n        type            fixedValue;\n        value           uniform (1 0 0);\n    }\n")
+        assert text.contains("    fixedWalls\n    {\n        type            noSlip;\n    }\n")
+        let d = hemofoam.io.parse_dict(text)?
+        let back = hemofoam.fields.vol_field_from_dict(d, "U", m)?
+        assert back.c[0][399] == 0.399
+        assert back.bc[1] == hemofoam.fields.Bc.NoSlip
+    }
+}

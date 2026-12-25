@@ -1,0 +1,218 @@
+/// `constant/polyMesh` in OpenFOAM's ASCII format: points, faces, owner, neighbour, boundary.
+namespace hemofoam.mesh
+
+/// One boundary patch as written in `polyMesh/boundary`.
+pub struct Patch {
+    name: str
+    ptype: str
+    start: u64
+    size: u64
+    /// The entries of the patch dictionary, kept to write the patch back unchanged.
+    dict: hemofoam.io.Dict
+}
+
+pub struct Mesh {
+    points: Vec<hemofoam.fields.V3>
+    /// Face `f` has the point labels `face_pts[face_off[f]..face_off[f + 1]]`.
+    face_off: Vec<u64>
+    face_pts: Vec<u64>
+    owner: Vec<u64>
+    neighbour: Vec<u64>
+    patches: Vec<Patch>
+    n_cells: u64
+    n_faces: u64
+    n_internal: u64
+    // Geometry, filled by `Mesh.update_geometry`.
+    cf: Vec<hemofoam.fields.V3> = []
+    sf: Vec<hemofoam.fields.V3> = []
+    mag_sf: Vec<f64> = []
+    cc: Vec<hemofoam.fields.V3> = []
+    vol: Vec<f64> = []
+    /// Linear interpolation weights (internal faces; 1 on boundary faces).
+    weights: Vec<f64> = []
+    /// `1/|d|` on internal faces, `1/|n (n & (Cf - C))|` on boundary faces.
+    delta_coeffs: Vec<f64> = []
+    /// `ownerStartAddr` of the LDU addressing (size `n_cells + 1`).
+    own_start: Vec<u64> = []
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { hemofoam.io.FoamError } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail hemofoam.io.FoamError { msg: "cannot read $path" },
+        std.Malformed { .. } => fail hemofoam.io.FoamError { msg: "$path is not ASCII text (binary format is not supported yet)" },
+    }
+}
+
+priv fn check_ascii(h: hemofoam.io.Dict, path: str) fails { hemofoam.io.FoamError } {
+    let fmt = h.word_or("format", "ascii")?
+    if fmt != "ascii" { fail hemofoam.io.FoamError { msg: "$path: format $fmt is not supported yet (only ascii)" } }
+}
+
+priv fn open_list(path: str) -> hemofoam.io.Scan needs { std.sys.Fs } fails { hemofoam.io.FoamError } {
+    let s = hemofoam.io.Scan.new(read_file(path)?)
+    let h = s.header()?
+    check_ascii(h, path)?
+    s
+}
+
+/// `N ( ... )` count of a list.
+priv fn list_size(mut s: hemofoam.io.Scan) -> u64 fails { hemofoam.io.FoamError } {
+    let n = s.label()?
+    if n < 0 { fail hemofoam.io.FoamError { msg: "negative list size" } }
+    n.to_u64()
+}
+
+pub fn read_points(path: str) -> Vec<hemofoam.fields.V3> needs { std.sys.Fs } fails { hemofoam.io.FoamError } {
+    let s = open_list(path)?
+    let n = list_size(mut s)?
+    let pts: Vec<hemofoam.fields.V3> = Vec.with_capacity(n)
+    s.expect('(')?
+    for _ in 0..n {
+        s.expect('(')?
+        let x = s.scalar()?
+        let y = s.scalar()?
+        let z = s.scalar()?
+        s.expect(')')?
+        pts.push(hemofoam.fields.V3 { x, y, z })
+    }
+    s.expect(')')?
+    pts
+}
+
+pub fn read_labels(path: str) -> Vec<u64> needs { std.sys.Fs } fails { hemofoam.io.FoamError } {
+    let s = open_list(path)?
+    let n = list_size(mut s)?
+    let out: Vec<u64> = Vec.with_capacity(n)
+    if s.peek()? == '{' {
+        // uniform list `N{value}`
+        s.expect('{')?
+        let v = s.label()?.to_u64()
+        s.expect('}')?
+        for _ in 0..n { out.push(v) }
+        return out
+    }
+    s.expect('(')?
+    for _ in 0..n { out.push(s.label()?.to_u64()) }
+    s.expect(')')?
+    out
+}
+
+/// Faces as CSR offsets plus point labels.
+pub fn read_faces(path: str) -> (Vec<u64>, Vec<u64>) needs { std.sys.Fs } fails { hemofoam.io.FoamError } {
+    let s = open_list(path)?
+    let n = list_size(mut s)?
+    let off: Vec<u64> = Vec.with_capacity(n + 1)
+    let pts: Vec<u64> = Vec.with_capacity(4 * n)
+    off.push(0)
+    s.expect('(')?
+    for _ in 0..n {
+        let k = s.label()?
+        s.expect('(')?
+        for _ in 0..k.to_u64() { pts.push(s.label()?.to_u64()) }
+        s.expect(')')?
+        off.push(pts.len())
+    }
+    s.expect(')')?
+    (off, pts)
+}
+
+pub fn read_boundary(path: str) -> Vec<Patch> needs { std.sys.Fs } fails { hemofoam.io.FoamError } {
+    let s = open_list(path)?
+    let n = list_size(mut s)?
+    s.expect('(')?
+    let start = s.pos
+    // the patch list body is a dictionary of named sub-dictionaries
+    let depth: u64 = 1
+    while depth > 0 {
+        s.skip()?
+        if s.pos >= s.text.len() { fail hemofoam.io.FoamError { msg: "$path: unterminated patch list" } }
+        let c = s.text.byte(s.pos)
+        if c == '(' { depth += 1 }
+        if c == ')' { depth -= 1 }
+        s.pos += 1
+    }
+    let body: str = s.text[start..s.pos - 1].clone()
+    let d = hemofoam.io.parse_dict(body)?
+    let out: Vec<Patch> = []
+    for e in d.entries {
+        if e.sub.len() == 0 { fail hemofoam.io.FoamError { msg: "$path: patch ${e.key} is not a dictionary" } }
+        let pd = e.sub[0].clone()
+        out.push(Patch {
+            name: e.key.clone(),
+            ptype: pd.word("type")?,
+            start: pd.label("startFace")?.to_u64(),
+            size: pd.label("nFaces")?.to_u64(),
+            dict: pd,
+        })
+    }
+    if out.len() != n { fail hemofoam.io.FoamError { msg: "$path: expected $n patches, found ${out.len()}" } }
+    out
+}
+
+/// Read `<case>/constant/polyMesh` and compute its geometry.
+pub fn read_mesh(case_dir: str) -> Mesh needs { std.sys.Fs } fails { hemofoam.io.FoamError } {
+    let dir = std.path.join(case_dir, "constant/polyMesh")
+    let points = read_points(std.path.join(dir, "points"))?
+    let (face_off, face_pts) = read_faces(std.path.join(dir, "faces"))?
+    let owner = read_labels(std.path.join(dir, "owner"))?
+    let neighbour = read_labels(std.path.join(dir, "neighbour"))?
+    let patches = read_boundary(std.path.join(dir, "boundary"))?
+    let n_faces = face_off.len() - 1
+    if owner.len() != n_faces { fail hemofoam.io.FoamError { msg: "owner has ${owner.len()} entries for $n_faces faces" } }
+    let n_cells: u64 = 0
+    for o in owner { if o + 1 > n_cells { n_cells = o + 1 } }
+    for c in neighbour { if c + 1 > n_cells { n_cells = c + 1 } }
+    let n_internal = neighbour.len()
+    for p in patches {
+        if p.start + p.size > n_faces { fail hemofoam.io.FoamError { msg: "patch ${p.name} runs past the last face" } }
+    }
+    let m = Mesh { points, face_off, face_pts, owner, neighbour, patches, n_cells, n_faces, n_internal }
+    m.update_geometry()
+    m
+}
+
+/// Patch index of boundary face `f` (a global face label), searched over the patch ranges.
+pub fn Mesh.patch_of(m: Mesh, f: u64) -> u64 {
+    for p in 0..m.patches.len() {
+        if f >= m.patches[p].start && f < m.patches[p].start + m.patches[p].size { return p }
+    }
+    m.patches.len()
+}
+
+pub fn Mesh.n_boundary(m: Mesh) -> u64 { m.n_faces - m.n_internal }
+
+/// True for patches that carry no finite-volume faces (`empty`).
+pub fn Mesh.is_empty_patch(m: Mesh, p: u64) -> bool { m.patches[p].ptype == "empty" }
+
+/// Number of solved directions: 3, or 2 when an `empty` patch removes one.
+pub fn Mesh.n_solution_d(m: Mesh) -> u64 {
+    let s = m.solution_d()
+    let n: u64 = 0
+    for c in 0..3 { if s[c] { n += 1 } }
+    n
+}
+
+/// Valid (solved) vector components, as OpenFOAM's `solutionD`: a direction is dropped when the
+/// `empty` patches' face normals point along it.
+pub fn Mesh.solution_d(m: Mesh) -> Vec<bool> {
+    let sum = hemofoam.fields.V3.zero()
+    let has_empty = false
+    for p in 0..m.patches.len() {
+        if m.is_empty_patch(p) && m.patches[p].size > 0 {
+            has_empty = true
+            for i in 0..m.patches[p].size {
+                let f = m.patches[p].start + i
+                let s = m.sf[f]
+                sum = sum.add(hemofoam.fields.V3 { x: s.x.abs(), y: s.y.abs(), z: s.z.abs() })
+            }
+        }
+    }
+    if !has_empty { return [true, true, true] }
+    let mag = sum.mag()
+    let out: Vec<bool> = []
+    for c in 0..3 {
+        // OpenFOAM: emptyDir = sum(mag(Sf))/mag(...) > 1e-6 -> not solved
+        out.push(sum.cmpt(c) / mag <= 0.000001)
+    }
+    out
+}

@@ -1,0 +1,39 @@
+namespace hemofoam.tests
+
+priv const CAVITY: str = "cases/cavity"
+
+test "cavity mesh sizes match checkMesh" {
+    provide { std.sys.Host } {
+        let m = hemofoam.mesh.read_mesh(CAVITY)?
+        assert m.points.len() == 882
+        assert m.n_faces == 1640
+        assert m.n_internal == 760
+        assert m.n_cells == 400
+        assert m.patches.len() == 3
+        assert m.patches[0].name == "movingWall"
+        assert m.patches[0].size == 20
+        assert m.patches[0].start == 760
+        assert m.patches[2].ptype == "empty"
+        assert m.upper_triangular()
+    }
+}
+
+test "cavity geometry" {
+    provide { std.sys.Host } {
+        let m = hemofoam.mesh.read_mesh(CAVITY)?
+        // cells are 0.005 x 0.005 x 0.01
+        let total: f64 = 0.0
+        for v in m.vol { total += v }
+        assert (total - 0.0001).abs() < 1e-18
+        assert (m.vol[0] - 2.5e-7).abs() < 1e-20
+        assert (m.cc[0].x - 0.0025).abs() < 1e-15
+        assert (m.mag_sf[0] - 5e-5).abs() < 1e-18
+        assert (m.weights[0] - 0.5).abs() < 1e-15
+        assert (m.delta_coeffs[0] - 200.0).abs() < 1e-9
+        // boundary face: distance from cell centre to wall is 0.0025
+        assert (m.delta_coeffs[760] - 400.0).abs() < 1e-9
+        let sd = m.solution_d()
+        assert sd[0] && sd[1] && !sd[2]
+        assert m.own_start[400] == 760
+    }
+}
