@@ -1,0 +1,219 @@
+/// Tokenizer for OpenFOAM ASCII files (dictionaries, fields, polyMesh lists).
+namespace hemofoam.io
+
+/// One token of an OpenFOAM stream.
+pub enum Tok {
+    Word(str)
+    Str(str)
+    Int(i64)
+    Num(f64)
+    Punct(u8)
+}
+
+/// A malformed or unsupported input file.
+pub struct FoamError {
+    msg: str
+}
+
+priv fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12
+}
+
+priv fn is_punct(c: u8) -> bool {
+    c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == ';' || c == ','
+}
+
+priv fn is_num_char(c: u8) -> bool {
+    (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-'
+}
+
+priv fn is_int_text(t: str) -> bool {
+    if t.len() == 0 { return false }
+    let start: u64 = if t.byte(0) == '-' || t.byte(0) == '+' { 1 } else { 0 }
+    if start == t.len() { return false }
+    for i in start..t.len() {
+        let c = t.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+/// Ends a word or number: whitespace, punctuation, a quote or the start of a comment.
+priv fn ends_token(text: str, i: u64) -> bool {
+    let c = text.byte(i)
+    if is_space(c) || is_punct(c) || c == '"' { return true }
+    if c == '/' && i + 1 < text.len() {
+        let d = text.byte(i + 1)
+        if d == '/' || d == '*' { return true }
+    }
+    false
+}
+
+/// Index just past the comment or whitespace run starting at `i`.
+priv fn skip_space(text: str, i0: u64) -> u64 fails { FoamError } {
+    let n = text.len()
+    let i = i0
+    while i < n {
+        let c = text.byte(i)
+        if is_space(c) {
+            i += 1
+        } else if c == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            while i < n && text.byte(i) != '\n' { i += 1 }
+        } else if c == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            i += 2
+            let closed = false
+            while i + 1 < n && !closed {
+                if text.byte(i) == '*' && text.byte(i + 1) == '/' {
+                    closed = true
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            if !closed { fail FoamError { msg: "unterminated /* comment" } }
+        } else {
+            return i
+        }
+    }
+    i
+}
+
+/// End of a word starting at `i`: balanced parentheses stay inside the word (`div(phi,U)`).
+priv fn word_end(text: str, i0: u64) -> u64 {
+    let n = text.len()
+    let i = i0
+    let depth: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            if depth == 0 { return i }
+            depth -= 1
+        } else if c == ',' {
+            if depth == 0 { return i }
+        } else if ends_token(text, i) {
+            return i
+        }
+        i += 1
+    }
+    i
+}
+
+/// Number tokens: integers become `Int`, everything else that parses becomes `Num`.
+priv fn number_tok(t: str) -> Option<Tok> {
+    if is_int_text(t) {
+        let v = std.num.parse_i64(t) catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        return .Some(Tok.Int(v))
+    }
+    let f = std.num.parse_f64(t) catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(Tok.Num(f))
+}
+
+/// Split `text` into tokens, dropping comments.
+pub fn tokenize(text: str) -> Vec<Tok> fails { FoamError } {
+    let toks: Vec<Tok> = []
+    let n = text.len()
+    let i: u64 = skip_space(text, 0)?
+    while i < n {
+        let c = text.byte(i)
+        if is_punct(c) {
+            toks.push(Tok.Punct(c))
+            i += 1
+        } else if c == '"' {
+            let j = i + 1
+            let s: str = ""
+            let start = j
+            while j < n && text.byte(j) != '"' {
+                if text.byte(j) == '\\' && j + 1 < n { j += 1 }
+                j += 1
+            }
+            if j >= n { fail FoamError { msg: "unterminated string" } }
+            s.push(text[start..j])
+            toks.push(Tok.Str(s))
+            i = j + 1
+        } else {
+            let numeric = (c >= '0' && c <= '9') || ((c == '-' || c == '+' || c == '.') && i + 1 < n && ((text.byte(i + 1) >= '0' && text.byte(i + 1) <= '9') || text.byte(i + 1) == '.'))
+            let done = false
+            if numeric {
+                let j = i
+                while j < n && is_num_char(text.byte(j)) { j += 1 }
+                if j >= n || ends_token(text, j) {
+                    let t: str = text[i..j].clone()
+                    if number_tok(t) is .Some(tok) {
+                        toks.push(tok)
+                        i = j
+                        done = true
+                    }
+                }
+            }
+            if !done {
+                let j = word_end(text, i)
+                if j == i { fail FoamError { msg: "unexpected character at byte $i" } }
+                let w: str = text[i..j].clone()
+                toks.push(Tok.Word(w))
+                i = j
+            }
+        }
+        i = skip_space(text, i)?
+    }
+    toks
+}
+
+/// The value of a number token.
+pub fn tok_f64(t: Tok) -> Option<f64> {
+    match t {
+        .Int(v) => .Some(v.to_f64())
+        .Num(v) => .Some(v)
+        _ => .None
+    }
+}
+
+/// True when `t` is the punctuation byte `c`.
+pub fn is_punct_tok(t: Tok, c: u8) -> bool {
+    if t is .Punct(p) { p == c } else { false }
+}
+
+/// Render a token the way OpenFOAM would print it.
+pub fn tok_text(t: Tok) -> str {
+    match t {
+        .Word(w) => w.clone()
+        .Str(s) => "\"$s\""
+        .Int(v) => "$v"
+        .Num(v) => fmt_g(v, 6)
+        .Punct(c) => {
+            let b: Vec<u8> = [c]
+            std.text.from_utf8(b) ?? "?"
+        }
+    }
+}
+
+test "tokenize dictionary text" {
+    let toks = tokenize("a 1; // c\n b (1 -2.5e-3 x); /* z */ div(phi,U) Gauss linear;")?
+    assert toks.len() == 14
+    assert toks[0] is .Word("a")
+    assert toks[1] is .Int(1)
+    assert is_punct_tok(toks[2], ';')
+    assert tok_f64(toks[6]) == .Some(-0.0025)
+    assert toks[10] is .Word("div(phi,U)")
+}
+
+test "tokenize face list" {
+    let toks = tokenize("2\n(\n4(1 22 463 442)\n3(0 1 2)\n)")?
+    assert toks[0] is .Int(2)
+    assert toks[2] is .Int(4)
+    assert is_punct_tok(toks[3], '(')
+    assert toks[4] is .Int(1)
+}
+
+test "tokenize strings and dims" {
+    let toks = tokenize("arch \"LSB;label=32\"; dimensions [0 1 -1 0 0 0 0];")?
+    assert toks[1] is .Str("LSB;label=32")
+    assert is_punct_tok(toks[4], '[')
+    assert toks[7] is .Int(-1)
+}

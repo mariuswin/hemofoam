@@ -1,0 +1,127 @@
+/// A byte cursor for the big ASCII lists of polyMesh files and fields, which would be slow to
+/// tokenize whole.
+namespace hemofoam.io
+
+pub struct Scan {
+    text: str
+    pos: u64 = 0
+}
+
+pub fn Scan.new(move text: str) -> Scan { Scan { text, pos: 0 } }
+
+/// Skip whitespace and comments.
+pub fn Scan.skip(mut s: Scan) fails { FoamError } {
+    s.pos = skip_space(s.text, s.pos)?
+}
+
+pub fn Scan.at_end(mut s: Scan) -> bool fails { FoamError } {
+    s.skip()?
+    s.pos >= s.text.len()
+}
+
+/// The next non-space byte, not consumed (0 at the end).
+pub fn Scan.peek(mut s: Scan) -> u8 fails { FoamError } {
+    s.skip()?
+    if s.pos >= s.text.len() { return 0 }
+    s.text.byte(s.pos)
+}
+
+pub fn Scan.expect(mut s: Scan, c: u8) fails { FoamError } {
+    let got = s.peek()?
+    if got != c {
+        let want: Vec<u8> = [c]
+        let ws = std.text.from_utf8(want) ?? "?"
+        fail FoamError { msg: "expected '$ws' at byte ${s.pos}" }
+    }
+    s.pos += 1
+}
+
+priv fn scan_token_end(text: str, i0: u64) -> u64 {
+    let i = i0
+    while i < text.len() && !ends_token(text, i) { i += 1 }
+    i
+}
+
+pub fn Scan.label(mut s: Scan) -> i64 fails { FoamError } {
+    s.skip()?
+    let start = s.pos
+    let end = scan_token_end(s.text, start)
+    if end == start { fail FoamError { msg: "expected an integer at byte $start" } }
+    let v = std.num.parse_i64(s.text[start..end]) catch {
+        std.Malformed { .. } => fail FoamError { msg: "expected an integer at byte $start" },
+        std.Overflow { .. } => fail FoamError { msg: "integer overflow at byte $start" },
+    }
+    s.pos = end
+    v
+}
+
+pub fn Scan.scalar(mut s: Scan) -> f64 fails { FoamError } {
+    s.skip()?
+    let start = s.pos
+    let end = scan_token_end(s.text, start)
+    if end == start { fail FoamError { msg: "expected a number at byte $start" } }
+    let v = std.num.parse_f64(s.text[start..end]) catch {
+        std.Malformed { .. } => fail FoamError { msg: "expected a number at byte $start" },
+    }
+    s.pos = end
+    v
+}
+
+/// A word token (up to whitespace or punctuation).
+pub fn Scan.word(mut s: Scan) -> str fails { FoamError } {
+    s.skip()?
+    let start = s.pos
+    let end = word_end(s.text, start)
+    s.pos = end
+    s.text[start..end].clone()
+}
+
+/// Skip the `FoamFile { ... }` header and return it as a dictionary.
+pub fn Scan.header(mut s: Scan) -> Dict fails { FoamError } {
+    s.skip()?
+    let start = s.pos
+    let w = s.word()?
+    if w != "FoamFile" {
+        s.pos = start
+        return Dict.empty()
+    }
+    s.expect('{')?
+    let body_start = s.pos
+    let depth: u64 = 1
+    while depth > 0 {
+        s.skip()?
+        if s.pos >= s.text.len() { fail FoamError { msg: "unterminated FoamFile header" } }
+        let c = s.text.byte(s.pos)
+        if c == '{' { depth += 1 }
+        if c == '}' { depth -= 1 }
+        if c == '"' {
+            s.pos += 1
+            while s.pos < s.text.len() && s.text.byte(s.pos) != '"' { s.pos += 1 }
+        }
+        s.pos += 1
+    }
+    let body: str = s.text[body_start..s.pos - 1].clone()
+    parse_dict(body)?
+}
+
+test "scan list" {
+    let s = Scan.new("FoamFile { class labelList; note \"n:3\"; }\n// c\n3\n(\n0\n1 2)")
+    let h = s.header()?
+    assert h.word("class")? == "labelList"
+    assert s.label()? == 3
+    s.expect('(')?
+    assert s.label()? == 0
+    assert s.label()? == 1
+    assert s.label()? == 2
+    s.expect(')')?
+    assert s.at_end()?
+}
+
+test "scan scalars" {
+    let s = Scan.new("(0.1 -2e-3 5)")
+    s.expect('(')?
+    assert s.scalar()? == 0.1
+    assert s.scalar()? == -0.002
+    assert s.scalar()? == 5.0
+    assert s.peek()? == ')'
+}

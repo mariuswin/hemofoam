@@ -1,0 +1,5 @@
+Package {
+    name: "hemofoam"
+    version: "0.1.0"
+    entry: "hemofoam.main"
+}

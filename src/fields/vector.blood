@@ -1,0 +1,48 @@
+/// A 3-vector with the operation order of OpenFOAM's `Vector<scalar>`.
+namespace hemofoam.fields
+
+@derive(Copy)
+pub struct V3 {
+    x: f64
+    y: f64
+    z: f64
+}
+
+pub fn V3.zero() -> V3 { V3 { x: 0.0, y: 0.0, z: 0.0 } }
+
+pub fn V3.add(a: V3, b: V3) -> V3 { V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+
+pub fn V3.sub(a: V3, b: V3) -> V3 { V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+/// `s*v`
+pub fn V3.scale(a: V3, s: f64) -> V3 { V3 { x: s * a.x, y: s * a.y, z: s * a.z } }
+
+/// `v/s`, componentwise division as OpenFOAM does it.
+pub fn V3.div(a: V3, s: f64) -> V3 { V3 { x: a.x / s, y: a.y / s, z: a.z / s } }
+
+/// Inner product `a & b`.
+pub fn V3.dot(a: V3, b: V3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+/// Cross product `a ^ b`.
+pub fn V3.cross(a: V3, b: V3) -> V3 {
+    V3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+pub fn V3.mag_sqr(a: V3) -> f64 { a.x * a.x + a.y * a.y + a.z * a.z }
+
+pub fn V3.mag(a: V3) -> f64 { a.mag_sqr().sqrt() }
+
+/// Component `c` (0, 1, 2).
+pub fn V3.cmpt(a: V3, c: u64) -> f64 {
+    if c == 0 { a.x } else if c == 1 { a.y } else { a.z }
+}
+
+test "vector algebra" {
+    let a = V3 { x: 1.0, y: 0.0, z: 0.0 }
+    let b = V3 { x: 0.0, y: 1.0, z: 0.0 }
+    let c = a.cross(b)
+    assert c.z == 1.0
+    assert a.add(b).mag_sqr() == 2.0
+    assert a.dot(b) == 0.0
+    assert V3 { x: 3.0, y: 4.0, z: 0.0 }.mag() == 5.0
+}

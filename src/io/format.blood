@@ -1,0 +1,65 @@
+/// Number formatting that matches C++ `std::ostream` in its default (general) float mode, as
+/// OpenFOAM uses it for fields (`writePrecision`), time names (`timePrecision`) and the log.
+namespace hemofoam.io
+
+priv fn strip_fraction_zeros(s: str) -> str {
+    if !s.contains(".") { return s.clone() }
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '0' { end -= 1 }
+    if end > 0 && s.byte(end - 1) == '.' { end -= 1 }
+    let out: str = s[0..end].clone()
+    out
+}
+
+/// `%.{prec}g` (C `printf` general format) without the `#` flag.
+pub fn fmt_g(x: f64, prec: u64) -> str {
+    if x.is_nan() { return "nan" }
+    if x.is_infinite() { return if x > 0.0 { "inf" } else { "-inf" } }
+    let p: u64 = if prec == 0 { 1 } else { prec }
+    if x == 0.0 {
+        if x.to_bits() >> 63 != 0 { return "-0" }
+        return "0"
+    }
+    let sci: str = ""
+    std.text.push_f64_sci(mut sci, x, (p - 1).to_u8())
+    // sci is `[-]d.ddde[+-]XX`
+    let epos = sci.find("e") ?? 0
+    let exp_text: str = sci[epos + 1..].clone()
+    let exp10: i64 = std.num.parse_i64(exp_text) ?? 0
+    if exp10 < -4 || exp10 >= p.to_i64() {
+        let mant: str = sci[0..epos].clone()
+        let out = strip_fraction_zeros(mant)
+        out.push("e")
+        out.push(if exp10 < 0 { "-" } else { "+" })
+        let a: i64 = if exp10 < 0 { -exp10 } else { exp10 }
+        if a < 10 { out.push("0") }
+        out.push("$a")
+        return out
+    }
+    let decimals: i64 = p.to_i64() - 1 - exp10
+    let fixed: str = ""
+    std.text.push_f64_ties_even(mut fixed, x, decimals.to_u8())
+    strip_fraction_zeros(fixed)
+}
+
+/// A scalar the way OpenFOAM writes it with precision `prec`.
+pub fn push_g(mut s: str, x: f64, prec: u64) {
+    s.push(fmt_g(x, prec))
+}
+
+test "general format like C++ streams" {
+    assert fmt_g(1.0, 6) == "1"
+    assert fmt_g(0.005, 6) == "0.005"
+    assert fmt_g(8.905112e-06, 6) == "8.90511e-06"
+    assert fmt_g(-1.79995e-19, 6) == "-1.79995e-19"
+    assert fmt_g(0.0492854123, 6) == "0.0492854"
+    assert fmt_g(0.5000000000000003, 6) == "0.5"
+    assert fmt_g(100.0, 6) == "100"
+    assert fmt_g(123456.0, 6) == "123456"
+    assert fmt_g(1234567.0, 6) == "1.23457e+06"
+    assert fmt_g(0.0001, 6) == "0.0001"
+    assert fmt_g(-0.000253405, 6) == "-0.000253405"
+    assert fmt_g(0.0, 6) == "0"
+    assert fmt_g(9.9999996, 6) == "10"
+    assert fmt_g(1e100, 6) == "1e+100"
+}

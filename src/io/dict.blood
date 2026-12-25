@@ -1,0 +1,336 @@
+/// OpenFOAM dictionaries: nested `{ }` blocks of `key value...;` entries, `$name` macro
+/// expansion, quoted (pattern) keys.
+namespace hemofoam.io
+
+/// One `key ...;` or `key { ... }` entry. A dictionary entry holds its body in `sub[0]`.
+pub struct Entry {
+    key: str
+    pattern: bool = false
+    toks: Vec<Tok>
+    sub: Vec<Dict>
+}
+
+pub struct Dict {
+    entries: Vec<Entry>
+}
+
+pub fn Dict.empty() -> Dict { Dict { entries: [] } }
+
+pub fn Entry.is_dict(e: Entry) -> bool { e.sub.len() > 0 }
+
+/// Matches an OpenFOAM key pattern in its common forms: `(a|b|c)` alternations of literal names,
+/// `.*` wildcards, and literals.
+pub fn key_matches(pat: str, key: str) -> bool {
+    glob_match(pat, 0, key, 0)
+}
+
+priv fn alt_end(pat: str, open: u64) -> u64 {
+    let depth: u64 = 0
+    for i in open..pat.len() {
+        let c = pat.byte(i)
+        if c == '(' { depth += 1 }
+        if c == ')' {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    pat.len()
+}
+
+priv fn glob_match(pat: str, pi: u64, key: str, ki: u64) -> bool {
+    if pi >= pat.len() { return ki >= key.len() }
+    let c = pat.byte(pi)
+    if c == '(' {
+        let close = alt_end(pat, pi)
+        let rest_start = close + 1
+        // try each alternative
+        let start = pi + 1
+        let depth: u64 = 0
+        let i = start
+        while i <= close {
+            let d = pat.byte(i)
+            if d == '(' { depth += 1 }
+            if d == ')' && depth > 0 { depth -= 1 } else if (d == '|' && depth == 0) || i == close {
+                let alt: str = pat[start..i].clone()
+                let rest: str = if rest_start < pat.len() { pat[rest_start..].clone() } else { "" }
+                let combined: str = alt.clone()
+                combined.push(rest)
+                if glob_match(combined, 0, key, ki) { return true }
+                start = i + 1
+            }
+            i += 1
+        }
+        return false
+    }
+    if c == '.' && pi + 1 < pat.len() && pat.byte(pi + 1) == '*' {
+        let k = ki
+        while k <= key.len() {
+            if glob_match(pat, pi + 2, key, k) { return true }
+            k += 1
+        }
+        return false
+    }
+    if ki >= key.len() { return false }
+    if c == '.' || c == key.byte(ki) { return glob_match(pat, pi + 1, key, ki + 1) }
+    false
+}
+
+/// Index of the entry for `key`: an exact key wins, else the last matching pattern key.
+pub fn Dict.find(d: Dict, key: str) -> Option<u64> {
+    let n = d.entries.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if !d.entries[i].pattern && d.entries[i].key == key { return .Some(i) }
+    }
+    i = n
+    while i > 0 {
+        i -= 1
+        if d.entries[i].pattern && key_matches(d.entries[i].key, key) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Dict.has(d: Dict, key: str) -> bool { d.find(key).is_some() }
+
+pub fn Dict.has_dict(d: Dict, key: str) -> bool {
+    if d.find(key) is .Some(i) { d.entries[i].sub.len() > 0 } else { false }
+}
+
+/// The sub-dictionary `key` (a copy).
+pub fn Dict.sub(d: Dict, key: str) -> Dict fails { FoamError } {
+    let .Some(i) = d.find(key) else { fail FoamError { msg: "keyword $key is undefined" } }
+    if d.entries[i].sub.len() == 0 { fail FoamError { msg: "keyword $key is not a dictionary" } }
+    d.entries[i].sub[0].clone()
+}
+
+/// The tokens of the primitive entry `key` (a copy).
+pub fn Dict.toks(d: Dict, key: str) -> Vec<Tok> fails { FoamError } {
+    let .Some(i) = d.find(key) else { fail FoamError { msg: "keyword $key is undefined" } }
+    if d.entries[i].sub.len() > 0 { fail FoamError { msg: "keyword $key is a dictionary, expected a value" } }
+    d.entries[i].toks.clone()
+}
+
+pub fn Dict.word(d: Dict, key: str) -> str fails { FoamError } {
+    let t = d.toks(key)?
+    if t.len() == 0 { fail FoamError { msg: "keyword $key has no value" } }
+    match t[0] {
+        .Word(w) => w.clone()
+        .Str(s) => s.clone()
+        _ => fail FoamError { msg: "keyword $key: expected a word, found ${tok_text(t[0])}" }
+    }
+}
+
+pub fn Dict.word_or(d: Dict, key: str, def: str) -> str fails { FoamError } {
+    if d.has(key) { d.word(key)? } else { def.clone() }
+}
+
+pub fn Dict.scalar(d: Dict, key: str) -> f64 fails { FoamError } {
+    let t = d.toks(key)?
+    // Accept the old `name [dims] value` form as well as a bare value.
+    let i: u64 = 0
+    if t.len() > 0 && t[0] is .Word(_) { i = 1 }
+    if i < t.len() && is_punct_tok(t[i], '[') {
+        while i < t.len() && !is_punct_tok(t[i], ']') { i += 1 }
+        i += 1
+    }
+    if i >= t.len() { fail FoamError { msg: "keyword $key: expected a number" } }
+    let .Some(v) = tok_f64(t[i]) else { fail FoamError { msg: "keyword $key: expected a number, found ${tok_text(t[i])}" } }
+    v
+}
+
+pub fn Dict.scalar_or(d: Dict, key: str, def: f64) -> f64 fails { FoamError } {
+    if d.has(key) { d.scalar(key)? } else { def }
+}
+
+pub fn Dict.label(d: Dict, key: str) -> i64 fails { FoamError } {
+    let t = d.toks(key)?
+    if t.len() == 0 { fail FoamError { msg: "keyword $key has no value" } }
+    match t[0] {
+        .Int(v) => v
+        _ => fail FoamError { msg: "keyword $key: expected an integer, found ${tok_text(t[0])}" }
+    }
+}
+
+pub fn Dict.label_or(d: Dict, key: str, def: i64) -> i64 fails { FoamError } {
+    if d.has(key) { d.label(key)? } else { def }
+}
+
+/// OpenFOAM `Switch`: yes/no, on/off, true/false, 1/0 ...
+pub fn Dict.switch_or(d: Dict, key: str, def: bool) -> bool fails { FoamError } {
+    if !d.has(key) { return def }
+    let t = d.toks(key)?
+    if t.len() == 0 { fail FoamError { msg: "keyword $key has no value" } }
+    match t[0] {
+        .Int(v) => v != 0
+        .Word(w) => {
+            if w == "yes" || w == "on" || w == "true" || w == "y" || w == "t" { true }
+            else if w == "no" || w == "off" || w == "false" || w == "n" || w == "f" || w == "none" { false }
+            else { fail FoamError { msg: "keyword $key: bad switch value $w" } }
+        }
+        _ => fail FoamError { msg: "keyword $key: bad switch value" }
+    }
+}
+
+/// Put `e` into `d`, replacing an entry of the same key (a dictionary merges into a dictionary).
+pub fn Dict.set(mut d: Dict, move e: Entry) {
+    for i in 0..d.entries.len() {
+        if d.entries[i].key == e.key && d.entries[i].pattern == e.pattern {
+            if d.entries[i].sub.len() > 0 && e.sub.len() > 0 {
+                let src = e.sub[0].clone()
+                for se in move src.entries {
+                    d.entries[i].sub[0].set(move se)
+                }
+            } else {
+                d.entries[i] = e
+            }
+            return
+        }
+    }
+    d.entries.push(move e)
+}
+
+priv fn lookup_scoped(stack: Vec<Dict>, name: str) -> Option<Entry> {
+    let k = stack.len()
+    while k > 0 {
+        k -= 1
+        if stack[k].find(name) is .Some(i) { return .Some(stack[k].entries[i].clone()) }
+    }
+    .None
+}
+
+/// Parse a whole file body (or any dictionary text) into a `Dict`.
+pub fn parse_dict(text: str) -> Dict fails { FoamError } {
+    let toks = tokenize(text)?
+    parse_dict_toks(toks)?
+}
+
+pub fn parse_dict_toks(toks: Vec<Tok>) -> Dict fails { FoamError } {
+    let stack: Vec<Dict> = [Dict.empty()]
+    let keys: Vec<str> = []
+    let pats: Vec<bool> = []
+    let n = toks.len()
+    let i: u64 = 0
+    while i < n {
+        if is_punct_tok(toks[i], '}') {
+            if stack.len() < 2 { fail FoamError { msg: "unbalanced }" } }
+            let d = stack.pop() ?? Dict.empty()
+            let k = keys.pop() ?? ""
+            let p = pats.pop() ?? false
+            let top = stack.len() - 1
+            stack[top].set(Entry { key: k, pattern: p, toks: [], sub: [d] })
+            i += 1
+            continue
+        }
+        if is_punct_tok(toks[i], ';') {
+            i += 1
+            continue
+        }
+        let key: str = ""
+        let pattern = false
+        match toks[i] {
+            .Word(w) => { key = w.clone() }
+            .Str(s) => {
+                key = s.clone()
+                pattern = true
+            }
+            .Int(v) => { key = "$v" }
+            _ => fail FoamError { msg: "expected a keyword, found ${tok_text(toks[i])}" }
+        }
+        if key.starts_with("#") {
+            if key == "#inputMode" || key == "#remove" {
+                i += 2
+                continue
+            }
+            fail FoamError { msg: "unsupported directive $key" }
+        }
+        if key.starts_with("$") && i + 1 < n && is_punct_tok(toks[i + 1], ';') {
+            let name: str = key[1..].clone()
+            let .Some(found) = lookup_scoped(stack, name) else { fail FoamError { msg: "macro $key: keyword $name is undefined" } }
+            if found.sub.len() == 0 { fail FoamError { msg: "macro $key: $name is not a dictionary" } }
+            let top = stack.len() - 1
+            let body = found.sub[0].clone()
+            for e in move body.entries {
+                stack[top].set(move e)
+            }
+            i += 2
+            continue
+        }
+        if i + 1 < n && is_punct_tok(toks[i + 1], '{') {
+            keys.push(key)
+            pats.push(pattern)
+            stack.push(Dict.empty())
+            i += 2
+            continue
+        }
+        // primitive entry: tokens up to ';' at bracket depth 0
+        let vals: Vec<Tok> = []
+        let depth: i64 = 0
+        i += 1
+        let ended = false
+        while i < n && !ended {
+            let t = toks[i]
+            if depth == 0 && is_punct_tok(t, ';') {
+                ended = true
+            } else {
+                if is_punct_tok(t, '(') || is_punct_tok(t, '[') { depth += 1 }
+                if is_punct_tok(t, ')') || is_punct_tok(t, ']') { depth -= 1 }
+                let expanded = false
+                if t is .Word(w) {
+                    if w.starts_with("$") && w.len() > 1 {
+                        let name: str = w[1..].clone()
+                        if lookup_scoped(stack, name) is .Some(found) {
+                            for x in found.toks { vals.push(x.clone()) }
+                            expanded = true
+                        }
+                    }
+                }
+                if !expanded { vals.push(t.clone()) }
+            }
+            i += 1
+        }
+        if !ended { fail FoamError { msg: "keyword $key: missing ;" } }
+        let top = stack.len() - 1
+        stack[top].set(Entry { key, pattern, toks: vals, sub: [] })
+    }
+    if stack.len() != 1 { fail FoamError { msg: "unbalanced {" } }
+    stack.pop() ?? Dict.empty()
+}
+
+/// Read and parse a dictionary file.
+pub fn read_dict(path: str) -> Dict needs { std.sys.Fs } fails { FoamError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail FoamError { msg: "cannot read $path" },
+        std.Malformed { .. } => fail FoamError { msg: "$path is not UTF-8 text" },
+    }
+    parse_dict(text) catch {
+        FoamError { msg } => fail FoamError { msg: "$path: $msg" },
+    }
+}
+
+test "nested dictionaries and macros" {
+    let d = parse_dict("FoamFile { version 2.0; } solvers { p { solver PCG; tolerance 1e-06; relTol 0.05; } pFinal { $$p; relTol 0; } \"(U|k)\" { solver smoothSolver; } } PISO { nCorrectors 2; }")?
+    let s = d.sub("solvers")?
+    let pf = s.sub("pFinal")?
+    assert pf.word("solver")? == "PCG"
+    assert pf.scalar("relTol")? == 0.0
+    assert pf.scalar("tolerance")? == 0.000001
+    assert s.sub("p")?.scalar("relTol")? == 0.05
+    assert s.sub("k")?.word("solver")? == "smoothSolver"
+    assert d.sub("PISO")?.label("nCorrectors")? == 2
+    assert !s.has("epsilon")
+}
+
+test "value macro and old style scalar" {
+    let d = parse_dict("nu [0 2 -1 0 0 0 0] 0.01; a 3; b $$a; c on;")?
+    assert d.scalar("nu")? == 0.01
+    assert d.label("b")? == 3
+    assert d.switch_or("c", false)?
+}
+
+test "key patterns" {
+    assert key_matches("(U|k|epsilon)", "k")
+    assert !key_matches("(U|k|epsilon)", "p")
+    assert key_matches("p.*", "pFinal")
+    assert key_matches("(U|k)Final", "UFinal")
+}
