@@ -1,0 +1,58 @@
+/// `checkMesh`-style statistics, laid out like OpenFOAM's so the numbers can be compared.
+namespace hemofoam.mesh
+
+pub fn mesh_stats_text(m: Mesh) -> str {
+    let s: str = ""
+    let internal_points: str = "0"
+    s.push("Mesh stats \n")
+    s.push("    points:           ${m.points.len()}\n")
+    s.push("    internal points:  $internal_points\n")
+    s.push("    faces:            ${m.n_faces}\n")
+    s.push("    internal faces:   ${m.n_internal}\n")
+    s.push("    cells:            ${m.n_cells}\n")
+    let fpc = (2 * m.n_internal + m.n_boundary()).to_f64() / m.n_cells.to_f64()
+    s.push("    faces per cell:   ${hemofoam.io.fmt_g(fpc, 6)}\n")
+    s.push("    boundary patches: ${m.patches.len()}\n\n")
+    s.push("Patches\n")
+    for p in m.patches {
+        s.push("    ${p.name}  type ${p.ptype}  faces ${p.size}  start ${p.start}\n")
+    }
+    let lo = m.points[0]
+    let hi = m.points[0]
+    for q in m.points {
+        lo = hemofoam.fields.V3 { x: lo.x.min(q.x), y: lo.y.min(q.y), z: lo.z.min(q.z) }
+        hi = hemofoam.fields.V3 { x: hi.x.max(q.x), y: hi.y.max(q.y), z: hi.z.max(q.z) }
+    }
+    s.push("\nGeometry\n")
+    s.push("    Overall domain bounding box (${g3(lo)}) (${g3(hi)})\n")
+    let vmin = m.vol[0]
+    let vmax = m.vol[0]
+    let vsum: f64 = 0.0
+    for v in m.vol {
+        vmin = vmin.min(v)
+        vmax = vmax.max(v)
+        vsum += v
+    }
+    s.push("    Min volume = ${hemofoam.io.fmt_g(vmin, 6)}. Max volume = ${hemofoam.io.fmt_g(vmax, 6)}.  Total volume = ${hemofoam.io.fmt_g(vsum, 6)}.\n")
+    let max_no: f64 = 0.0
+    for f in 0..m.n_internal {
+        let d = m.cc[m.neighbour[f]].sub(m.cc[m.owner[f]])
+        let cosv = d.dot(m.sf[f]) / (d.mag() * m.mag_sf[f])
+        let ang = cosv.min(1.0).acos() * 180.0 / std.f64.PI
+        max_no = max_no.max(ang)
+    }
+    s.push("    Mesh non-orthogonality Max: ${hemofoam.io.fmt_g(max_no, 6)}\n")
+    let sd = m.solution_d()
+    s.push("    Solved directions: (${if sd[0] { "1" } else { "0" }} ${if sd[1] { "1" } else { "0" }} ${if sd[2] { "1" } else { "0" }})\n")
+    s.push("    Upper triangular ordering ${if m.upper_triangular() { "OK" } else { "FAILED" }}.\n")
+    s
+}
+
+priv fn g3(v: hemofoam.fields.V3) -> str {
+    "${hemofoam.io.fmt_g(v.x, 6)} ${hemofoam.io.fmt_g(v.y, 6)} ${hemofoam.io.fmt_g(v.z, 6)}"
+}
+
+pub fn check_mesh(case_dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { hemofoam.io.FoamError, std.sys.IoError } {
+    let m = read_mesh(case_dir)?
+    std.sys.Stdio.write_out(mesh_stats_text(m))?
+}

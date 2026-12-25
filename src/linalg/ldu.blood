@@ -1,0 +1,108 @@
+/// LDU matrices (OpenFOAM's `lduMatrix`): a diagonal plus one upper and one lower coefficient
+/// per internal face, addressed by the face's owner (`lower`) and neighbour (`upper`) cells.
+namespace hemofoam.linalg
+
+pub struct LduAddr {
+    /// Owner cell of each internal face (OpenFOAM `lowerAddr`).
+    lo: Vec<u64>
+    /// Neighbour cell of each internal face (OpenFOAM `upperAddr`).
+    up: Vec<u64>
+    /// First face of each cell's row in `up`/`lo` order (size `n_cells + 1`).
+    own_start: Vec<u64>
+    n_cells: u64
+}
+
+pub fn LduAddr.from_mesh(m: hemofoam.mesh.Mesh) -> LduAddr {
+    let lo: Vec<u64> = Vec.with_capacity(m.n_internal)
+    for f in 0..m.n_internal { lo.push(m.owner[f]) }
+    LduAddr { lo, up: m.neighbour.clone(), own_start: m.own_start.clone(), n_cells: m.n_cells }
+}
+
+pub fn LduAddr.n_faces(a: LduAddr) -> u64 { a.up.len() }
+
+/// The scalar system solved by the linear solvers.
+pub struct Ldu {
+    diag: Vec<f64>
+    upper: Vec<f64>
+    lower: Vec<f64>
+    /// True when `lower` differs from `upper` (OpenFOAM `asymmetric()`).
+    asym: bool
+}
+
+/// `Apsi = A psi`, in OpenFOAM's face-loop order.
+pub fn amul(mut apsi: Vec<f64>, a: Ldu, ad: LduAddr, psi: Vec<f64>) {
+    let n = ad.n_cells
+    for c in 0..n { apsi[c] = a.diag[c] * psi[c] }
+    for f in 0..ad.up.len() {
+        let u = ad.up[f]
+        let l = ad.lo[f]
+        apsi[u] += a.lower[f] * psi[l]
+        apsi[l] += a.upper[f] * psi[u]
+    }
+}
+
+/// `rA = b - A psi`
+pub fn residual(mut ra: Vec<f64>, a: Ldu, ad: LduAddr, psi: Vec<f64>, b: Vec<f64>) {
+    let n = ad.n_cells
+    for c in 0..n { ra[c] = b[c] - a.diag[c] * psi[c] }
+    for f in 0..ad.up.len() {
+        let u = ad.up[f]
+        let l = ad.lo[f]
+        ra[u] -= a.lower[f] * psi[l]
+        ra[l] -= a.upper[f] * psi[u]
+    }
+}
+
+/// Row sums of A.
+pub fn sum_a(mut s: Vec<f64>, a: Ldu, ad: LduAddr) {
+    for c in 0..ad.n_cells { s[c] = a.diag[c] }
+    for f in 0..ad.up.len() {
+        s[ad.up[f]] += a.lower[f]
+        s[ad.lo[f]] += a.upper[f]
+    }
+}
+
+/// `lduMatrix::H(psi)`: minus the off-diagonal part applied to `psi`.
+pub fn h_op(mut h: Vec<f64>, a: Ldu, ad: LduAddr, psi: Vec<f64>) {
+    for c in 0..ad.n_cells { h[c] = 0.0 }
+    for f in 0..ad.up.len() {
+        let u = ad.up[f]
+        let l = ad.lo[f]
+        h[u] -= a.lower[f] * psi[l]
+        h[l] -= a.upper[f] * psi[u]
+    }
+}
+
+/// `lduMatrix::faceH(psi)`: `upper*psi[u] - lower*psi[l]` per internal face.
+pub fn face_h(a: Ldu, ad: LduAddr, psi: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(ad.up.len())
+    for f in 0..ad.up.len() {
+        out.push(a.upper[f] * psi[ad.up[f]] - a.lower[f] * psi[ad.lo[f]])
+    }
+    out
+}
+
+pub fn sum_mag(v: Vec<f64>) -> f64 {
+    let s: f64 = 0.0
+    for x in v { s += x.abs() }
+    s
+}
+
+pub fn sum_prod(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let s: f64 = 0.0
+    for i in 0..a.len() { s += a[i] * b[i] }
+    s
+}
+
+pub fn sum_sqr(a: Vec<f64>) -> f64 {
+    let s: f64 = 0.0
+    for x in a { s += x * x }
+    s
+}
+
+pub fn average(a: Vec<f64>) -> f64 {
+    if a.len() == 0 { return 0.0 }
+    let s: f64 = 0.0
+    for x in a { s += x }
+    s / a.len().to_f64()
+}

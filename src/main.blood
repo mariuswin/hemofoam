@@ -1,0 +1,82 @@
+/// Command-line entry: `hemofoam <application> [-case DIR] [options]`.
+namespace hemofoam
+
+pub struct Args {
+    app: str
+    case_dir: str = "."
+    time: str = ""
+    field: str = ""
+}
+
+priv fn usage() -> str {
+    """
+    usage: hemofoam <application> [-case DIR] [options]
+
+    applications:
+      icoFoam                 transient incompressible laminar solver (PISO)
+      checkMesh               read constant/polyMesh and print mesh statistics
+      foamFormat -time T -field NAME
+                              read a vol field and write it back in place (I/O round trip)
+      version                 print the version
+
+    """
+}
+
+priv fn parse_args(a: Vec<str>) -> Args fails { hemofoam.io.FoamError } {
+    if a.len() == 0 { fail hemofoam.io.FoamError { msg: "no application given" } }
+    let out = Args { app: a[0].clone() }
+    let i: u64 = 1
+    while i < a.len() {
+        let k = a[i].clone()
+        if (k == "-case" || k == "-time" || k == "-field") && i + 1 < a.len() {
+            let v = a[i + 1].clone()
+            if k == "-case" { out.case_dir = v } else if k == "-time" { out.time = v } else { out.field = v }
+            i += 2
+        } else {
+            fail hemofoam.io.FoamError { msg: "unknown option $k" }
+        }
+    }
+    out
+}
+
+priv fn run(a: Args) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { hemofoam.io.FoamError, std.sys.IoError } {
+    if a.app == "icoFoam" {
+        hemofoam.solvers.ico_foam(a.case_dir)?
+    } else if a.app == "checkMesh" {
+        hemofoam.mesh.check_mesh(a.case_dir)?
+    } else if a.app == "foamFormat" {
+        if a.time == "" || a.field == "" { fail hemofoam.io.FoamError { msg: "foamFormat needs -time and -field" } }
+        let m = hemofoam.mesh.read_mesh(a.case_dir)?
+        let dir = std.path.join(a.case_dir, a.time)
+        let f = hemofoam.fields.read_vol_field(dir, a.field, m)?
+        hemofoam.fields.write_text_file(std.path.join(dir, a.field), hemofoam.fields.vol_field_text(f, m, a.time, 6))?
+    } else if a.app == "version" {
+        std.sys.Stdio.write_out("hemoFoam 0.1.0 (OpenFOAM v2606 case format)\n")?
+    } else {
+        fail hemofoam.io.FoamError { msg: "unknown application ${a.app}" }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let argv = std.os.args()
+    let a = parse_args(argv) catch {
+        hemofoam.io.FoamError { msg } => {
+            std.sys.Stdio.eprintln("hemofoam: $msg")
+            std.sys.Stdio.eprintln(usage())
+            return 2
+        }
+    }
+    try {
+        run(a)?
+        0
+    } catch {
+        hemofoam.io.FoamError { msg } => {
+            std.sys.Stdio.eprintln("\n--> FOAM FATAL ERROR: $msg\n")
+            1
+        }
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("hemofoam: I/O error")
+            1
+        }
+    }
+}

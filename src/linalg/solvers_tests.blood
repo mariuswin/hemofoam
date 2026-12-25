@@ -1,0 +1,71 @@
+namespace hemofoam.linalg
+
+/// 1D Poisson -u'' = 1 on (0, 1), u(0) = u(1) = 0, n cells: the LDU system of a cell-centred
+/// finite-volume discretisation (boundary faces at distance h/2).
+priv fn poisson_1d(n: u64) -> (Ldu, LduAddr, Vec<f64>) {
+    let h = 1.0 / n.to_f64()
+    let lo: Vec<u64> = []
+    let up: Vec<u64> = []
+    let upper: Vec<f64> = []
+    for i in 0..n - 1 {
+        lo.push(i)
+        up.push(i + 1)
+        upper.push(-1.0 / h)
+    }
+    let own_start: Vec<u64> = []
+    for i in 0..n { own_start.push(if i < n - 1 { i } else { n - 1 }) }
+    own_start.push(n - 1)
+    let diag: Vec<f64> = Vec.filled(n, 2.0 / h)
+    diag[0] = 1.0 / h + 2.0 / h
+    diag[n - 1] = 1.0 / h + 2.0 / h
+    let src: Vec<f64> = Vec.filled(n, h)
+    (Ldu { diag, upper: upper.clone(), lower: upper, asym: false }, LduAddr { lo, up, own_start, n_cells: n }, src)
+}
+
+priv fn max_err(psi: Vec<f64>) -> f64 {
+    let n = psi.len()
+    let h = 1.0 / n.to_f64()
+    let e: f64 = 0.0
+    for i in 0..n {
+        let x = (i.to_f64() + 0.5) * h
+        let exact = 0.5 * x * (1.0 - x)
+        e = e.max((psi[i] - exact).abs())
+    }
+    e
+}
+
+test "PCG with DIC solves 1D Poisson to the analytic solution" {
+    let (a, ad, b) = poisson_1d(100)
+    let psi: Vec<f64> = Vec.filled(100, 0.0)
+    let c = SolverControls { solver: "PCG", preconditioner: "DIC", tolerance: 1e-12 }
+    let p = solve(a, ad, mut psi, b, c, "u")?
+    assert p.final_res < 1e-12
+    assert p.iters <= 100
+    // the cell-centred scheme is exact for a quadratic up to the boundary treatment
+    assert max_err(psi) < 1e-4
+}
+
+test "PBiCGStab and smoothSolver agree with PCG" {
+    let (a, ad, b) = poisson_1d(40)
+    let p1: Vec<f64> = Vec.filled(40, 0.0)
+    let p2: Vec<f64> = Vec.filled(40, 0.0)
+    let p3: Vec<f64> = Vec.filled(40, 0.0)
+    let _ = solve(a, ad, mut p1, b, SolverControls { solver: "PCG", preconditioner: "DIC", tolerance: 1e-13 }, "u")?
+    let r2 = solve(a, ad, mut p2, b, SolverControls { solver: "PBiCGStab", preconditioner: "DILU", tolerance: 1e-13 }, "u")?
+    let r3 = solve(a, ad, mut p3, b, SolverControls { solver: "smoothSolver", smoother: "symGaussSeidel", tolerance: 1e-11, max_iter: 100000 }, "u")?
+    assert r2.final_res < 1e-13
+    assert r3.final_res < 1e-11
+    let d2: f64 = 0.0
+    let d3: f64 = 0.0
+    for i in 0..40 {
+        d2 = d2.max((p1[i] - p2[i]).abs())
+        d3 = d3.max((p1[i] - p3[i]).abs())
+    }
+    assert d2 < 1e-10
+    assert d3 < 1e-8
+}
+
+test "solver log line format" {
+    let p = SolverPerf { solver_name: "DICPCG", field: "p", initial: 1.0, final_res: 0.0492854, iters: 12 }
+    assert perf_line(p) == "DICPCG:  Solving for p, Initial residual = 1, Final residual = 0.0492854, No Iterations 12\n"
+}

@@ -1,0 +1,6 @@
+/// icoFoam: transient incompressible laminar Navier-Stokes, PISO.
+namespace hemofoam.solvers
+
+pub fn ico_foam(case_dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { hemofoam.io.FoamError, std.sys.IoError } {
+    fail hemofoam.io.FoamError { msg: "icoFoam is not implemented yet ($case_dir)" }
+}

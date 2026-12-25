@@ -1,0 +1,307 @@
+/// Linear solvers with OpenFOAM's algorithms, residual normalisation and convergence tests:
+/// PCG, PBiCGStab, smoothSolver (GaussSeidel, symGaussSeidel); preconditioners DIC, DILU,
+/// diagonal, none.
+namespace hemofoam.linalg
+
+const SMALL_: f64 = 1.0e-20
+const VSMALL_: f64 = 1.0e-300
+const GREAT_: f64 = 1.0e20
+
+/// Solver settings from an `fvSolution` `solvers` entry.
+pub struct SolverControls {
+    solver: str
+    preconditioner: str = "none"
+    smoother: str = ""
+    tolerance: f64 = 0.000001
+    rel_tol: f64 = 0.0
+    max_iter: u64 = 1000
+    min_iter: u64 = 0
+    n_sweeps: u64 = 1
+    log: bool = true
+}
+
+pub struct SolverPerf {
+    solver_name: str
+    field: str
+    initial: f64 = 0.0
+    final_res: f64 = 0.0
+    iters: u64 = 0
+    converged: bool = false
+    singular: bool = false
+}
+
+pub fn controls_from_dict(d: hemofoam.io.Dict) -> SolverControls fails { hemofoam.io.FoamError } {
+    let solver = d.word("solver")?
+    let pre: str = "none"
+    if d.has_dict("preconditioner") {
+        pre = d.sub("preconditioner")?.word("preconditioner")?
+    } else if d.has("preconditioner") {
+        pre = d.word("preconditioner")?
+    }
+    SolverControls {
+        solver,
+        preconditioner: pre,
+        smoother: d.word_or("smoother", "")?,
+        tolerance: d.scalar_or("tolerance", 0.000001)?,
+        rel_tol: d.scalar_or("relTol", 0.0)?,
+        max_iter: d.label_or("maxIter", 1000)?.to_u64(),
+        min_iter: d.label_or("minIter", 0)?.to_u64(),
+        n_sweeps: d.label_or("nSweeps", 1)?.to_u64(),
+        log: d.label_or("log", 1)? != 0,
+    }
+}
+
+/// `SolverPerformance::checkConvergence`
+pub fn check_convergence(mut p: SolverPerf, tol: f64, rel_tol: f64) -> bool {
+    p.converged = p.final_res < tol || (rel_tol > SMALL_ && p.final_res < rel_tol * p.initial)
+    p.converged
+}
+
+priv fn check_singularity(mut p: SolverPerf, x: f64) -> bool {
+    p.singular = x < VSMALL_
+    p.singular
+}
+
+/// `lduMatrix::solver::normFactor` (default L1-scaled norm).
+pub fn norm_factor(a: Ldu, ad: LduAddr, psi: Vec<f64>, source: Vec<f64>, apsi: Vec<f64>) -> f64 {
+    let tmp: Vec<f64> = Vec.filled(ad.n_cells, 0.0)
+    sum_a(mut tmp, a, ad)
+    let avg = average(psi)
+    let s: f64 = 0.0
+    for c in 0..ad.n_cells {
+        let t = tmp[c] * avg
+        s += (apsi[c] - t).abs() + (source[c] - t).abs()
+    }
+    s + SMALL_
+}
+
+/// The log line OpenFOAM prints for one solve.
+pub fn perf_line(p: SolverPerf) -> str {
+    if p.singular {
+        return "${p.solver_name}:  Solving for ${p.field}:  solution singularity\n"
+    }
+    "${p.solver_name}:  Solving for ${p.field}, Initial residual = ${hemofoam.io.fmt_g(p.initial, 6)}, Final residual = ${hemofoam.io.fmt_g(p.final_res, 6)}, No Iterations ${p.iters}\n"
+}
+
+// ---------------------------------------------------------------- preconditioners
+
+/// Reciprocal DIC/DILU diagonal; `none`/`diagonal` handled in `precondition`.
+priv fn precon_rd(a: Ldu, ad: LduAddr, name: str) -> Vec<f64> {
+    let rd = a.diag.clone()
+    if name == "DIC" || name == "DILU" {
+        for f in 0..ad.up.len() {
+            let u = ad.up[f]
+            rd[u] -= a.upper[f] * a.lower[f] / rd[ad.lo[f]]
+        }
+    }
+    for c in 0..rd.len() { rd[c] = 1.0 / rd[c] }
+    rd
+}
+
+priv fn precondition(mut wa: Vec<f64>, ra: Vec<f64>, a: Ldu, ad: LduAddr, rd: Vec<f64>, name: str) {
+    let n = ad.n_cells
+    if name == "none" {
+        for c in 0..n { wa[c] = ra[c] }
+        return
+    }
+    for c in 0..n { wa[c] = rd[c] * ra[c] }
+    if name == "diagonal" { return }
+    let nf = ad.up.len()
+    for f in 0..nf {
+        let u = ad.up[f]
+        wa[u] -= rd[u] * a.lower[f] * wa[ad.lo[f]]
+    }
+    let f = nf
+    while f > 0 {
+        f -= 1
+        let l = ad.lo[f]
+        wa[l] -= rd[l] * a.upper[f] * wa[ad.up[f]]
+    }
+}
+
+priv fn precon_name(c: SolverControls, a: Ldu) -> str fails { hemofoam.io.FoamError } {
+    let p = c.preconditioner
+    if p == "none" || p == "diagonal" { return p.clone() }
+    if p == "DIC" || p == "FDIC" {
+        if a.asym { fail hemofoam.io.FoamError { msg: "preconditioner $p needs a symmetric matrix" } }
+        return "DIC"
+    }
+    if p == "DILU" {
+        return "DILU"
+    }
+    fail hemofoam.io.FoamError { msg: "preconditioner $p is not supported (DIC, DILU, diagonal, none)" }
+}
+
+// ---------------------------------------------------------------- solvers
+
+pub fn pcg(a: Ldu, ad: LduAddr, mut psi: Vec<f64>, source: Vec<f64>, c: SolverControls, field: str) -> SolverPerf fails { hemofoam.io.FoamError } {
+    if a.asym { fail hemofoam.io.FoamError { msg: "PCG needs a symmetric matrix (field $field); use PBiCGStab or smoothSolver" } }
+    let pname = precon_name(c, a)?
+    let perf = SolverPerf { solver_name: "${c.preconditioner}PCG", field: field.clone() }
+    let n = ad.n_cells
+    let pa: Vec<f64> = Vec.filled(n, 0.0)
+    let wa: Vec<f64> = Vec.filled(n, 0.0)
+    let wara = GREAT_
+    let wara_old = wara
+    amul(mut wa, a, ad, psi)
+    let ra: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..n { ra[i] = source[i] - wa[i] }
+    let nf = norm_factor(a, ad, psi, source, wa)
+    perf.initial = sum_mag(ra) / nf
+    perf.final_res = perf.initial
+    if c.min_iter > 0 || !check_convergence(mut perf, c.tolerance, c.rel_tol) {
+        let rd = precon_rd(a, ad, pname)
+        loop {
+            wara_old = wara
+            precondition(mut wa, ra, a, ad, rd, pname)
+            wara = sum_prod(wa, ra)
+            if perf.iters == 0 {
+                for i in 0..n { pa[i] = wa[i] }
+            } else {
+                let beta = wara / wara_old
+                for i in 0..n { pa[i] = wa[i] + beta * pa[i] }
+            }
+            amul(mut wa, a, ad, pa)
+            let wapa = sum_prod(wa, pa)
+            if check_singularity(mut perf, wapa.abs() / nf) { break }
+            let alpha = wara / wapa
+            for i in 0..n {
+                psi[i] += alpha * pa[i]
+                ra[i] -= alpha * wa[i]
+            }
+            perf.final_res = sum_mag(ra) / nf
+            perf.iters += 1
+            let more = (perf.iters < c.max_iter && !check_convergence(mut perf, c.tolerance, c.rel_tol)) || perf.iters < c.min_iter
+            if !more { break }
+        }
+    }
+    perf
+}
+
+pub fn pbicgstab(a: Ldu, ad: LduAddr, mut psi: Vec<f64>, source: Vec<f64>, c: SolverControls, field: str) -> SolverPerf fails { hemofoam.io.FoamError } {
+    let pname = precon_name(c, a)?
+    let perf = SolverPerf { solver_name: "${c.preconditioner}PBiCGStab", field: field.clone() }
+    let n = ad.n_cells
+    let pa: Vec<f64> = Vec.filled(n, 0.0)
+    let ya: Vec<f64> = Vec.filled(n, 0.0)
+    amul(mut ya, a, ad, psi)
+    let ra: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..n { ra[i] = source[i] - ya[i] }
+    let nf = norm_factor(a, ad, psi, source, ya)
+    perf.initial = sum_mag(ra) / nf
+    perf.final_res = perf.initial
+    if c.min_iter > 0 || !check_convergence(mut perf, c.tolerance, c.rel_tol) {
+        let aya: Vec<f64> = Vec.filled(n, 0.0)
+        let sa: Vec<f64> = Vec.filled(n, 0.0)
+        let za: Vec<f64> = Vec.filled(n, 0.0)
+        let ta: Vec<f64> = Vec.filled(n, 0.0)
+        let ra0 = ra.clone()
+        let ra0ra: f64 = 0.0
+        let alpha: f64 = 0.0
+        let omega: f64 = 0.0
+        let rd = precon_rd(a, ad, pname)
+        loop {
+            let ra0ra_old = ra0ra
+            ra0ra = sum_prod(ra0, ra)
+            if check_singularity(mut perf, ra0ra.abs()) { break }
+            if perf.iters == 0 {
+                for i in 0..n { pa[i] = ra[i] }
+            } else {
+                if check_singularity(mut perf, omega.abs()) { break }
+                let beta = (ra0ra / ra0ra_old) * (alpha / omega)
+                for i in 0..n { pa[i] = ra[i] + beta * (pa[i] - omega * aya[i]) }
+            }
+            precondition(mut ya, pa, a, ad, rd, pname)
+            amul(mut aya, a, ad, ya)
+            let ra0aya = sum_prod(ra0, aya)
+            alpha = ra0ra / ra0aya
+            for i in 0..n { sa[i] = ra[i] - alpha * aya[i] }
+            perf.final_res = sum_mag(sa) / nf
+            if perf.iters >= c.min_iter && check_convergence(mut perf, c.tolerance, c.rel_tol) {
+                for i in 0..n { psi[i] += alpha * ya[i] }
+                perf.iters += 1
+                return perf
+            }
+            precondition(mut za, sa, a, ad, rd, pname)
+            amul(mut ta, a, ad, za)
+            let tata = sum_sqr(ta)
+            omega = sum_prod(ta, sa) / tata
+            for i in 0..n {
+                psi[i] += alpha * ya[i] + omega * za[i]
+                ra[i] = sa[i] - omega * ta[i]
+            }
+            perf.final_res = sum_mag(ra) / nf
+            perf.iters += 1
+            let more = (perf.iters < c.max_iter && !check_convergence(mut perf, c.tolerance, c.rel_tol)) || perf.iters < c.min_iter
+            if !more { break }
+        }
+    }
+    perf
+}
+
+/// One or more Gauss-Seidel sweeps; `sym` adds the backward sweep (`symGaussSeidel`).
+pub fn gauss_seidel(a: Ldu, ad: LduAddr, mut psi: Vec<f64>, source: Vec<f64>, n_sweeps: u64, sym: bool, mut bprime: Vec<f64>) {
+    let n = ad.n_cells
+    for _ in 0..n_sweeps {
+        for c in 0..n { bprime[c] = source[c] }
+        let fend = ad.own_start[0]
+        for c in 0..n {
+            let fstart = fend
+            fend = ad.own_start[c + 1]
+            let psii = bprime[c]
+            for f in fstart..fend { psii -= a.upper[f] * psi[ad.up[f]] }
+            psii /= a.diag[c]
+            for f in fstart..fend { bprime[ad.up[f]] -= a.lower[f] * psii }
+            psi[c] = psii
+        }
+        if sym {
+            let fstart = ad.own_start[n]
+            let c = n
+            while c > 0 {
+                c -= 1
+                let fe = fstart
+                fstart = ad.own_start[c]
+                let psii = bprime[c]
+                for f in fstart..fe { psii -= a.upper[f] * psi[ad.up[f]] }
+                psii /= a.diag[c]
+                psi[c] = psii
+            }
+        }
+    }
+}
+
+pub fn smooth_solver(a: Ldu, ad: LduAddr, mut psi: Vec<f64>, source: Vec<f64>, c: SolverControls, field: str) -> SolverPerf fails { hemofoam.io.FoamError } {
+    let sym = c.smoother == "symGaussSeidel"
+    if !sym && c.smoother != "GaussSeidel" {
+        fail hemofoam.io.FoamError { msg: "smoother ${c.smoother} is not supported (GaussSeidel, symGaussSeidel)" }
+    }
+    let perf = SolverPerf { solver_name: "smoothSolver", field: field.clone() }
+    let n = ad.n_cells
+    let apsi: Vec<f64> = Vec.filled(n, 0.0)
+    amul(mut apsi, a, ad, psi)
+    let nf = norm_factor(a, ad, psi, source, apsi)
+    let res: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0..n { res[i] = source[i] - apsi[i] }
+    perf.initial = sum_mag(res) / nf
+    perf.final_res = perf.initial
+    if c.min_iter > 0 || !check_convergence(mut perf, c.tolerance, c.rel_tol) {
+        let bprime: Vec<f64> = Vec.filled(n, 0.0)
+        loop {
+            gauss_seidel(a, ad, mut psi, source, c.n_sweeps, sym, mut bprime)
+            residual(mut res, a, ad, psi, source)
+            perf.final_res = sum_mag(res) / nf
+            perf.iters += c.n_sweeps
+            let more = (perf.iters < c.max_iter && !check_convergence(mut perf, c.tolerance, c.rel_tol)) || perf.iters < c.min_iter
+            if !more { break }
+        }
+    }
+    perf
+}
+
+/// Solve `A psi = source` with the solver named in `c`.
+pub fn solve(a: Ldu, ad: LduAddr, mut psi: Vec<f64>, source: Vec<f64>, c: SolverControls, field: str) -> SolverPerf fails { hemofoam.io.FoamError } {
+    if c.solver == "PCG" { return pcg(a, ad, mut psi, source, c, field)? }
+    if c.solver == "PBiCGStab" || c.solver == "PBiCG" { return pbicgstab(a, ad, mut psi, source, c, field)? }
+    if c.solver == "smoothSolver" { return smooth_solver(a, ad, mut psi, source, c, field)? }
+    fail hemofoam.io.FoamError { msg: "linear solver ${c.solver} is not supported (PCG, PBiCGStab, smoothSolver)" }
+}
