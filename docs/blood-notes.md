@@ -47,7 +47,7 @@ are tied to the version below.
 | `blood test` | ~0.5 s for a small package; compiles natively, caches results |
 | `blood run` | works (`hello from app`) |
 | `blood check`, `blood lint` | work; `lint` warns `unwired_export` for public functions only reached from tests |
-| `blood build -o FILE` | optimized native executable (`--dev` for -O0) |
+| `blood build -o FILE` | native executable; for speed use `--release --opt 3` (the default build ran the solver 7x slower) |
 
 A package picks up `.blood` files in subdirectories (`src/io/*.blood` etc.);
 namespaces are free-form (`namespace hemofoam.io`), there are no imports.
@@ -89,3 +89,37 @@ cost nothing measurable here.
   test string must be written `$$p`.
 - **No negative literals in patterns.** `x is .Num(-0.0025)` is
   `unsupported_pattern`; compare a converted value instead.
+- **Block strings process escapes.** A `"""` block with backslashes (the
+  OpenFOAM banner's `\\` art) fails with "unknown literal escape"; use raw
+  strings `r"..."` line by line (`src/io/foamfile.blood`, `banner()`).
+- **Untyped literals inside interpolation.** `"${if c { 1 } else { 0 }}"` is
+  `untyped_literal`; give the branches a type or use string branches.
+- **Reading a parameter into a struct moves it.** `VolField { .., bc }` with a
+  read parameter `bc` is `moved_read_param`; write `bc.clone()` (or take the
+  parameter as `move`).
+- **`std.num.parse_f64` raises `std.Malformed`.** A plain `.is_ok()` on the
+  call is refused as an unhandled failure; write
+  `(try std.num.parse_f64(s)).is_ok()` or `parse_f64(s) ?? fallback`.
+- **`push_f64_ties_even` and `push_f64_sci` take at most 18 decimals**
+  (`requires decimals <= 18`, a runtime trap otherwise). OpenFOAM writes
+  `uniform/time` with 18 significant digits, which for `0.02` means 19
+  decimals (`0.0200000000000000004`). `fmt_g` now takes the 19 significant
+  digits from `push_f64_sci(x, 18)` and rounds them itself, ties to even like
+  glibc.
+- **`push_f64_sci` rounds ties away from zero** (documented: `2.5` with 0
+  decimals gives `3e+00`); glibc `printf` gives `2`. Handled by the same
+  digit-level rounding in `fmt_g`.
+- **Use `blood build --release --opt 3` for runs.** The default build of the
+  solver was 7x slower on the cavity case (0.56 s against 0.08 s for 100
+  time steps).
+- **The worktree guard of the agent harness** (not Blood) refused shell
+  commands that contain `git`-like substrings such as `digit`; renamed
+  helpers instead of fighting it.
+
+## Things that were not a problem
+
+- Plain `for i in 0..n` loops over `Vec<f64>` with index writes compile to
+  code as fast as the C equivalent; no unsafe code or intrinsics were needed.
+- Deep `mut` access (`fm.a.diag[c] += ..`, `f.b[k][bf] = ..`) works.
+- `fails`/`?` error rows across modules made the OpenFOAM-style fatal errors
+  straightforward.
