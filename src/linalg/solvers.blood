@@ -165,11 +165,15 @@ pub fn pcg(a: Ldu, ad: LduAddr, mut psi: Vec<f64>, source: Vec<f64>, c: SolverCo
             let wapa = sum_prod(wa, pa)
             if check_singularity(mut perf, wapa.abs() / nf) { break }
             let alpha = wara / wapa
+            // gSumMag(rA) fused into the update; same summation order
+            let smag: f64 = 0.0
             for i in 0..n {
                 psi[i] += alpha * pa[i]
-                ra[i] -= alpha * wa[i]
+                let r = ra[i] - alpha * wa[i]
+                ra[i] = r
+                smag += r.abs()
             }
-            perf.final_res = sum_mag(ra) / nf
+            perf.final_res = smag / nf
             perf.iters += 1
             let more = (perf.iters < c.max_iter && !check_convergence(mut perf, c.tolerance, c.rel_tol)) || perf.iters < c.min_iter
             if !more { break }

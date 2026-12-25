@@ -125,7 +125,7 @@ priv fn seconds(ns: u64) -> str {
     hemofoam.io.fmt_g(s, 6)
 }
 
-pub fn ico_foam(case_dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { hemofoam.io.FoamError, std.sys.IoError } {
+pub fn ico_foam(case_dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { hemofoam.io.FoamError, std.sys.IoError } {
     let t_start = std.sys.Clock.now()
     let log: str = ""
     out(mut log, "hemoFoam icoFoam (OpenFOAM v2606 icoFoam algorithm)\nCase   : $case_dir\n\n")?
@@ -194,6 +194,8 @@ pub fn ico_foam(case_dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock 
         out(mut log, "Courant Number mean: ${hemofoam.io.fmt_g(co_mean, 6)} max: ${hemofoam.io.fmt_g(co_max, 6)}\n")?
 
         // UEqn = ddt(U) + div(phi, U) - laplacian(nu, U)
+        // ddtCorr reads only U.old and phi.old, so one evaluation serves every corrector
+        let dcorr = hemofoam.fv.ddt_corr(m, u_old, phi_old, dt)
         let ueqn = hemofoam.fv.fvm_ddt_euler(m, 3, u_old.c, dt)
         let w = hemofoam.fv.scheme_weights(m, div_scheme, phi.v)?
         ueqn.add(hemofoam.fv.fvm_div(m, ad, phi.v, u, w))
@@ -235,7 +237,6 @@ pub fn ico_foam(case_dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock 
                 }
             }
             let rau_f = hemofoam.fv.interpolate(m, rau, 0)
-            let dcorr = hemofoam.fv.ddt_corr(m, u_old, phi_old, dt)
             let phi_hbya = hemofoam.fv.fvc_flux(m, hbya)
             for f in 0..m.n_faces { phi_hbya[f] = phi_hbya[f] + rau_f[f] * dcorr[f] }
             adjust_phi(m, mut phi_hbya, u, need_ref)?

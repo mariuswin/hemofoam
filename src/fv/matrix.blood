@@ -193,7 +193,7 @@ pub fn FvMatrix.flux(fm: FvMatrix, m: hemofoam.mesh.Mesh, ad: hemofoam.linalg.Ld
 
 /// Segregated solve of the matrix for `psi`, one valid component at a time; returns the log
 /// lines. `ctrl` comes from `fvSolution` for the field name `dict_name`.
-pub fn FvMatrix.solve(fm: FvMatrix, m: hemofoam.mesh.Mesh, ad: hemofoam.linalg.LduAddr, mut psi: hemofoam.fields.VolField, ctrl: hemofoam.linalg.SolverControls) -> str fails { hemofoam.io.FoamError } {
+pub fn FvMatrix.solve(fm: FvMatrix, m: hemofoam.mesh.Mesh, ad: hemofoam.linalg.LduAddr, mut psi: hemofoam.fields.VolField, ctrl: hemofoam.linalg.SolverControls) -> str needs { std.tasks.Tasks } fails { hemofoam.io.FoamError } {
     let log: str = ""
     let source: Vec<Vec<f64>> = fm.source.clone()
     for p in 0..m.patches.len() {
@@ -205,22 +205,58 @@ pub fn FvMatrix.solve(fm: FvMatrix, m: hemofoam.mesh.Mesh, ad: hemofoam.linalg.L
     }
     let valid: Vec<bool> = if fm.nc == 3 { m.solution_d() } else { [true] }
     let names: Vec<str> = ["x", "y", "z"]
+    let ks: Vec<u64> = []
+    let fnames: Vec<str> = []
     for k in 0..fm.nc {
-        if !valid[k] { continue }
-        let sys = hemofoam.linalg.Ldu { diag: fm.a.diag.clone(), upper: fm.a.upper.clone(), lower: fm.a.lower.clone(), asym: fm.a.asym }
-        for p in 0..m.patches.len() {
-            if !active_patch(m, p) { continue }
-            for i in 0..m.patches[p].size {
-                let face = m.patches[p].start + i
-                sys.diag[m.owner[face]] += fm.ic[k][face - m.n_internal]
-            }
+        if valid[k] {
+            ks.push(k)
+            fnames.push(if fm.nc == 1 { psi.name.clone() } else { "${psi.name}${names[k]}" })
         }
-        let fname: str = if fm.nc == 1 { psi.name.clone() } else { "${psi.name}${names[k]}" }
-        let x = psi.c[k].clone()
-        let perf = hemofoam.linalg.solve(sys, ad, mut x, source[k], ctrl, fname)?
-        psi.c[k] = x
+    }
+    // The components are independent systems (OpenFOAM solves them one after the other, but no
+    // component reads another), so they run on separate threads with unchanged arithmetic.
+    let results: Vec<(Vec<f64>, hemofoam.linalg.SolverPerf)> = []
+    if ks.len() == 2 {
+        let (r0, r1) = all {
+            solve_cmpt(fm, m, ad, ks[0], psi.c[ks[0]], source[ks[0]], ctrl, fnames[0])?,
+            solve_cmpt(fm, m, ad, ks[1], psi.c[ks[1]], source[ks[1]], ctrl, fnames[1])?,
+        }
+        results.push(r0)
+        results.push(r1)
+    } else if ks.len() == 3 {
+        let (r0, r1, r2) = all {
+            solve_cmpt(fm, m, ad, 0, psi.c[0], source[0], ctrl, fnames[0])?,
+            solve_cmpt(fm, m, ad, 1, psi.c[1], source[1], ctrl, fnames[1])?,
+            solve_cmpt(fm, m, ad, 2, psi.c[2], source[2], ctrl, fnames[2])?,
+        }
+        results.push(r0)
+        results.push(r1)
+        results.push(r2)
+    } else {
+        for j in 0..ks.len() {
+            results.push(solve_cmpt(fm, m, ad, ks[j], psi.c[ks[j]], source[ks[j]], ctrl, fnames[j])?)
+        }
+    }
+    for j in 0..ks.len() {
+        let (x, perf) = results[j].clone()
+        psi.c[ks[j]] = x
         if ctrl.log { log.push(hemofoam.linalg.perf_line(perf)) }
     }
     correct_bcs(mut psi, m)
     log
+}
+
+/// Solve component `k`: the matrix with that component's boundary diagonal, from `x0`.
+priv fn solve_cmpt(fm: FvMatrix, m: hemofoam.mesh.Mesh, ad: hemofoam.linalg.LduAddr, k: u64, x0: Vec<f64>, src: Vec<f64>, ctrl: hemofoam.linalg.SolverControls, fname: str) -> (Vec<f64>, hemofoam.linalg.SolverPerf) fails { hemofoam.io.FoamError } {
+    let sys = hemofoam.linalg.Ldu { diag: fm.a.diag.clone(), upper: fm.a.upper.clone(), lower: fm.a.lower.clone(), asym: fm.a.asym }
+    for p in 0..m.patches.len() {
+        if !active_patch(m, p) { continue }
+        for i in 0..m.patches[p].size {
+            let face = m.patches[p].start + i
+            sys.diag[m.owner[face]] += fm.ic[k][face - m.n_internal]
+        }
+    }
+    let x = x0.clone()
+    let perf = hemofoam.linalg.solve(sys, ad, mut x, src, ctrl, fname)?
+    (x, perf)
 }

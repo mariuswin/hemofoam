@@ -19,7 +19,7 @@ priv fn poisson_1d(n: u64) -> (Ldu, LduAddr, Vec<f64>) {
     diag[0] = 1.0 / h + 2.0 / h
     diag[n - 1] = 1.0 / h + 2.0 / h
     let src: Vec<f64> = Vec.filled(n, h)
-    (Ldu { diag, upper: upper.clone(), lower: upper, asym: false }, LduAddr { lo, up, own_start, n_cells: n }, src)
+    (Ldu { diag, upper: upper.clone(), lower: upper, asym: false }, LduAddr.new(lo, up, own_start, n), src)
 }
 
 priv fn max_err(psi: Vec<f64>) -> f64 {

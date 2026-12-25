@@ -12,10 +12,14 @@ pub struct LduAddr {
     n_cells: u64
 }
 
+pub fn LduAddr.new(lo: Vec<u64>, up: Vec<u64>, own_start: Vec<u64>, n_cells: u64) -> LduAddr {
+    LduAddr { lo: lo.clone(), up: up.clone(), own_start: own_start.clone(), n_cells }
+}
+
 pub fn LduAddr.from_mesh(m: hemofoam.mesh.Mesh) -> LduAddr {
     let lo: Vec<u64> = Vec.with_capacity(m.n_internal)
     for f in 0..m.n_internal { lo.push(m.owner[f]) }
-    LduAddr { lo, up: m.neighbour.clone(), own_start: m.own_start.clone(), n_cells: m.n_cells }
+    LduAddr.new(lo, m.neighbour, m.own_start, m.n_cells)
 }
 
 pub fn LduAddr.n_faces(a: LduAddr) -> u64 { a.up.len() }
