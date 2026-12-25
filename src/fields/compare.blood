@@ -1,0 +1,72 @@
+/// `foamCompare`: field-by-field differences between two runs of the same case.
+namespace hemofoam.fields
+
+pub struct FieldDiff {
+    max_abs: f64
+    max_ref: f64
+    n: u64
+}
+
+/// Internal values of any vol/surface scalar or vector field file, as component lists.
+pub fn read_internal(path: str, m: hemofoam.mesh.Mesh) -> Vec<Vec<f64>> needs { std.sys.Fs } fails { hemofoam.io.FoamError } {
+    let d = hemofoam.io.parse_dict(read_text_file(path)?) catch {
+        hemofoam.io.FoamError { msg } => fail hemofoam.io.FoamError { msg: "$path: $msg" },
+    }
+    let class_name = d.sub("FoamFile")?.word("class")?
+    let nc: u64 = if class_name.ends_with("VectorField") { 3 } else if class_name.ends_with("ScalarField") { 1 } else {
+        fail hemofoam.io.FoamError { msg: "$path: unsupported class $class_name" }
+    }
+    let n = if class_name.starts_with("surface") { m.n_internal } else { m.n_cells }
+    hemofoam.io.parse_field_value(d.toks("internalField")?, nc, n)?
+}
+
+pub fn field_diff(a: Vec<Vec<f64>>, b: Vec<Vec<f64>>) -> FieldDiff {
+    let d = FieldDiff { max_abs: 0.0, max_ref: 0.0, n: 0 }
+    for k in 0..a.len() {
+        for i in 0..a[k].len() {
+            d.max_abs = d.max_abs.max((a[k][i] - b[k][i]).abs())
+            d.max_ref = d.max_ref.max(a[k][i].abs())
+            d.n += 1
+        }
+    }
+    d
+}
+
+/// Compare every field file present in both cases at every common time; returns the report and
+/// the largest relative difference.
+pub fn compare_cases(ref_case: str, test_case: str) -> (str, f64) needs { std.sys.Fs } fails { hemofoam.io.FoamError } {
+    let m = hemofoam.mesh.read_mesh(ref_case)?
+    let report: str = "time        field  max|ref|       max|diff|      relative\n"
+    let worst: f64 = 0.0
+    for t in hemofoam.solvers.time_dirs(ref_case)? {
+        if t == "0" { continue }
+        let tb = std.path.join(test_case, t)
+        if !(std.sys.Fs.exists(tb) ?? false) {
+            report.push("$t: missing in $test_case\n")
+            worst = 1.0
+            continue
+        }
+        let names: Vec<str> = ["U", "p", "phi"]
+        for name in names {
+            let pa = std.path.join(std.path.join(ref_case, t), name)
+            let pb = std.path.join(tb, name)
+            if !(std.sys.Fs.exists(pa) ?? false) { continue }
+            if !(std.sys.Fs.exists(pb) ?? false) {
+                report.push("$t $name: missing in $test_case\n")
+                worst = 1.0
+                continue
+            }
+            let d = field_diff(read_internal(pa, m)?, read_internal(pb, m)?)
+            let rel = if d.max_ref > 0.0 { d.max_abs / d.max_ref } else { d.max_abs }
+            worst = worst.max(rel)
+            report.push("${pad(t, 12)}${pad(name, 7)}${pad(hemofoam.io.fmt_g(d.max_ref, 6), 15)}${pad(hemofoam.io.fmt_g(d.max_abs, 6), 15)}${hemofoam.io.fmt_g(rel, 6)}\n")
+        }
+    }
+    (report, worst)
+}
+
+priv fn pad(s: str, w: u64) -> str {
+    let out = s.clone()
+    while out.len() < w { out.push(" ") }
+    out
+}

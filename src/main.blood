@@ -17,6 +17,8 @@ priv fn usage() -> str {
       checkMesh               read constant/polyMesh and print mesh statistics
       foamFormat -time T -field NAME
                               read a vol field and write it back in place (I/O round trip)
+      foamCompare -case REF -against TEST
+                              max/relative differences of U, p, phi per time directory
       version                 print the version
 
     """
@@ -28,9 +30,9 @@ priv fn parse_args(a: Vec<str>) -> Args fails { hemofoam.io.FoamError } {
     let i: u64 = 1
     while i < a.len() {
         let k = a[i].clone()
-        if (k == "-case" || k == "-time" || k == "-field") && i + 1 < a.len() {
+        if (k == "-case" || k == "-time" || k == "-field" || k == "-against") && i + 1 < a.len() {
             let v = a[i + 1].clone()
-            if k == "-case" { out.case_dir = v } else if k == "-time" { out.time = v } else { out.field = v }
+            if k == "-case" { out.case_dir = v } else if k == "-time" { out.time = v } else { out.field = v } // -field and -against share the slot
             i += 2
         } else {
             fail hemofoam.io.FoamError { msg: "unknown option $k" }
@@ -50,6 +52,11 @@ priv fn run(a: Args) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { 
         let dir = std.path.join(a.case_dir, a.time)
         let f = hemofoam.fields.read_vol_field(dir, a.field, m)?
         hemofoam.fields.write_text_file(std.path.join(dir, a.field), hemofoam.fields.vol_field_text(f, m, a.time, 6))?
+    } else if a.app == "foamCompare" {
+        if a.field == "" { fail hemofoam.io.FoamError { msg: "foamCompare needs -case REF -against TEST" } }
+        let (report, worst) = hemofoam.fields.compare_cases(a.case_dir, a.field)?
+        std.sys.Stdio.write_out(report)?
+        std.sys.Stdio.write_out("max relative difference: ${hemofoam.io.fmt_g(worst, 6)}\n")?
     } else if a.app == "version" {
         std.sys.Stdio.write_out("hemoFoam 0.1.0 (OpenFOAM v2606 case format)\n")?
     } else {

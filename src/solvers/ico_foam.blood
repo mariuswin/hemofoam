@@ -247,8 +247,7 @@ pub fn ico_foam(case_dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock 
                 for c in 0..m.n_cells { peqn.source[0][c] += m.vol[c] * divp[c] }
                 if need_ref { peqn.set_reference(piso.p_ref_cell, piso.p_ref_value) }
                 let final_inner = corr == piso.n_correctors && nonorth == piso.n_non_orth + 1
-                let ctrl = if final_inner { pf_ctrl.clone() } else { p_ctrl.clone() }
-                let l = peqn.solve(m, ad, mut p, ctrl)?
+                let l = if final_inner { peqn.solve(m, ad, mut p, pf_ctrl)? } else { peqn.solve(m, ad, mut p, p_ctrl)? }
                 out(mut log, l)?
                 if nonorth == piso.n_non_orth + 1 {
                     let fl = peqn.flux(m, ad, p)
