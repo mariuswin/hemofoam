@@ -39,8 +39,8 @@ Works:
 - Output: `U`, `p`, `phi` and `uniform/time` per write time
   (`writeControl timeStep|runTime`, `writePrecision`, `timePrecision`), ASCII.
 
-Not yet: non-orthogonal correction on skewed meshes, binary/compressed I/O,
-cyclic/AMI patches, other solvers, turbulence, parallel runs. See
+Scope is icoFoam and its comparison with OpenFOAM. Not yet: non-orthogonal
+correction on skewed meshes, binary/compressed I/O, cyclic/AMI patches. See
 [docs/next.md](docs/next.md).
 
 ## Validation against OpenFOAM v2606
@@ -63,17 +63,39 @@ level of the solver tolerances.
 
 ### Performance
 
-Single core, x86-64, hemoFoam built with `blood build --release --opt 3`,
-OpenFOAM v2606 from nixpkgs (`-O3`). `ExecutionTime` of the last time step:
+x86-64 (Intel Coffee Lake), hemoFoam built with `blood build --release --opt 3`,
+OpenFOAM v2606 from nixpkgs (`-O3`, serial). `ExecutionTime` of the last time
+step, runs interleaved:
 
-| Case | OpenFOAM icoFoam | hemoFoam icoFoam |
+| Case | OpenFOAM icoFoam | hemoFoam, 1 thread | hemoFoam, default |
+|---|---|---|---|
+| `cases/cavity`, 400 cells, 100 steps | 0.08 s | 0.08 s | 0.08 s |
+| cavity 200x200, 40 000 cells, 100 steps | 51.4 s, 51.6 s | 56.4 s, 56.9 s | 50.4 s, 47.9 s |
+
+"default" solves Ux and Uy at the same time on two threads (`all { .. }` on
+Blood's task pool). The two are independent systems, so the results stay
+bit-identical; `BLOOD_THREADS=1` turns this off. Everything else is serial in
+both programs.
+
+Where the time goes, measured with `perf` on a 100x100 cavity (user cycles,
+single thread):
+
+| | OpenFOAM | hemoFoam |
 |---|---|---|
-| `cases/cavity`, 400 cells, 100 steps | 0.08 s | 0.08 s |
-| cavity 200x200, 40 000 cells, 100 steps | 47.4 s | 56.6 s |
+| DIC preconditioner (PCG for p) | 6.35 G | 6.29 G |
+| symGaussSeidel (U) | 5.48 G | 5.57 G |
+| Amul | 2.98 G | 3.25 G |
+| total | 22.2 G | 23.8 G |
 
-On the large case nearly all of the time is in the DIC-preconditioned CG
-pressure solve (90 to 356 iterations per solve, 266 on average); hemoFoam is about 20%
-slower there. Blood checks array bounds on every access.
+The two programs spend their time in the same kernels, at the same speed.
+These kernels are recurrences: in a DIC or Gauss-Seidel sweep every cell
+needs the finished value of its neighbour, so the CPU waits on
+load-multiply-subtract chains, and neither SIMD nor more cores help without
+changing the algorithm. Blood runs that chain as fast as C (6.7 ns per cell
+for both sweeps, `clang -O3` and Blood measured on the same grid). Large
+speed-ups would need a different preconditioner or smoother, and then the
+iteration counts and results would no longer match OpenFOAM's. Details and
+the experiments that did not pay off: [docs/blood-notes.md](docs/blood-notes.md).
 
 ## Install Blood
 

@@ -77,6 +77,52 @@ checks on (Blood always checks):
 Same result bit for bit (`5.4403014033452845e+26`). Bounds and overflow checks
 cost nothing measurable here.
 
+### The solver kernels against C and OpenFOAM
+
+The DIC preconditioner sweep (OpenFOAM's face loop, forward and backward) on a
+100x100 and a 200x200 five-point grid, `clang -O3` against `blood build
+--release --opt 3`, same arithmetic:
+
+| | 100x100 | 200x200 |
+|---|---|---|
+| C | 6.70 ns/cell | 6.84 ns/cell |
+| Blood | 6.72 ns/cell | 6.82 ns/cell |
+
+Identical checksums. The sweep is a recurrence (each cell needs the finished
+value of its lower neighbours), so it runs at the latency of a load, a
+multiply and a subtract per face in any language; the bounds checks fit into
+the waiting time.
+
+`perf record` of the 100x100 icoFoam case shows the same picture for the whole
+solver: OpenFOAM spends 6.35 G cycles in `DICPreconditioner::precondition`,
+hemoFoam 6.29 G in `precondition`; symGaussSeidel 5.48 G against 5.57 G; Amul
+2.98 G against 3.25 G. hemoFoam's remaining single-core gap (23.8 G against
+22.2 G cycles in total) is in the assembly code around the solvers.
+
+Tried and dropped, all measured with `perf stat` user cycles:
+
+- Cell-based ("gather") Amul, residual and Gauss-Seidel (the order OpenFOAM's
+  `hasLowerCSR` path uses, bit-identical): 4% more cycles; the short inner
+  loops cost more instructions than the scattered stores they replace.
+- Wavefront (level-scheduled) sweeps, bit-identical: 13% more cycles; the
+  jumps through memory cost more than the broken dependency chain gains, in C
+  as well.
+- 32-bit face addressing like OpenFOAM's labels: no change.
+
+What helped: solving the velocity components concurrently with `all { .. }`
+under `std.tasks.PoolTasks` (bit-identical, they are independent systems), and
+fusing the residual norm into the PCG update loop.
+
+### Tasks
+
+- `all { a, b }` runs both arms on the pool and returns a tuple; arms may use
+  `?`. The enclosing functions need `needs { std.tasks.Tasks }` up to the
+  root, and the root must `provide { std.tasks.PoolTasks } { .. }` itself:
+  `std.tasks.Tasks` has no default layer, and `provide` of a layer is only
+  allowed in `main` or a test.
+- `BLOOD_THREADS=1` pins the pool to one thread (the arms then run one after
+  the other), which keeps single-core comparisons possible.
+
 ## Pitfalls and workarounds
 
 - **Test titles are definitions.** `test "twice"` next to `fn twice` fails
